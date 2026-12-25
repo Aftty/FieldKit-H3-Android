@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="kr.fieldkit.h3.mac"
+    android:versionCode="100000"
+    android:versionName="1.0.0">
+
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+
+    <uses-feature android:name="android.hardware.vulkan.level" android:version="1" android:required="false" />
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="false" />
+
+    <application
+        android:name=".FieldApp"
+        android:label="FieldKit H3"
+        android:largeHeap="true"
+        android:usesCleartextTraffic="true"
+        android:icon="@drawable/field_icon"
+        android:roundIcon="@drawable/field_icon"
+        android:appCategory="game"
+        android:isGame="true"
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:requestLegacyExternalStorage="true"
+        android:theme="@style/Theme.FieldKit">
+
+        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
+
+        <meta-data
+            android:name="android.game_mode_config"
+            android:resource="@xml/game_mode_config" />
+
+        <activity
+            android:name=".FieldActivity"
+            android:screenOrientation="portrait"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity android:name=".FieldPadTestActivity" android:exported="false"
+            android:screenOrientation="sensorLandscape" android:theme="@style/Theme.FieldKit.Game" />
+
+        <activity
+            android:name=".LayoutEditActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@style/Theme.FieldKit.Game"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen|smallestScreenSize|uiMode|density|fontScale|locale|layoutDirection|colorMode" />
+
+        <activity
+            android:name=".GameActivity"
+            android:exported="false"
+            android:process=":game"
+            android:launchMode="singleTop"
+            android:screenOrientation="behind"
+            android:theme="@style/Theme.FieldKit.Game"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen|smallestScreenSize|uiMode|density|fontScale|locale|layoutDirection|colorMode" />
+
+        <service
+            android:name=".GameKeepAliveService"
+            android:exported="false"
+            android:process=":game"
+            android:foregroundServiceType="mediaPlayback" />
+
+        <service
+            android:name=".DownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <service
+            android:name=".SteamHostService"
+            android:exported="false"
+            android:process=":steam" />
+
+        <provider
+            android:name=".LogFileProvider"
+            android:authorities="kr.fieldkit.h3.mac.logs"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <provider
+            android:name=".SavesDocumentsProvider"
+            android:authorities="kr.fieldkit.h3.mac.saves"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
+    </application>
+</manifest>

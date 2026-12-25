@@ -1,0 +1,382 @@
+package kr.fieldkit.h3.mac
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.app.Dialog
+import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.net.Uri
+import android.text.InputType
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+
+class SignInUi(private val activity: Activity, private val ui: UiKit) {
+    private companion object {
+        /** The store whose window is open, -1 = none. Kept with the stores' own state, not with a screen. */
+        var wanted = -1
+        /** The account name typed last, for a form that comes back after a refusal or a rotation. */
+        var typedName = ""
+    }
+
+    private fun dp(v: Int): Int = (v * activity.resources.displayMetrics.density).toInt()
+    private val match = ViewGroup.LayoutParams.MATCH_PARENT
+    private val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+    private val wide: Boolean get() = ui.landscape
+
+    private var dialog: Dialog? = null
+    private var card: FrameLayout? = null
+    private var shown = ""
+
+    /** The window is there (or comes back with the next [update]). */
+    val isOpen: Boolean get() = wanted >= 0
+
+    fun openSteamQr() {
+        wanted = 0
+        if (SteamStore.auth == SteamStore.Auth.SIGNED_OUT) SteamStore.signInWithQr(activity)
+        update()
+    }
+
+    fun open() {
+        wanted = 0
+        SteamStore.error = null
+        update()
+    }
+
+    fun update() {
+        if (wanted < 0) return
+        val signedIn = SteamStore.auth == SteamStore.Auth.SIGNED_IN
+        if (signedIn) {
+            wanted = -1
+            typedName = ""
+            dismiss()
+            return
+        }
+        val now = "steam:${SteamStore.auth}:${SteamStore.busyText}:${SteamStore.codeWasWrong}:${SteamStore.codeMailedTo}:${SteamStore.qrUrl}:${SteamStore.error}"
+        if (dialog != null && now == shown) return
+        val follows = now.substringBefore(":http") == shown.substringBefore(":http")  // only the QR code was replaced
+        shown = now
+        show(steam(), animate = !follows)
+    }
+
+    private fun close() {
+        wanted = -1
+        dismiss()
+        SteamStore.error = null
+        SteamStore.cancelSignIn()
+    }
+
+    fun turned() {
+        val host = card ?: return
+        host.layoutParams = cardLp()
+    }
+
+    private fun cardLp(): FrameLayout.LayoutParams {
+        val narrow = activity.resources.configuration.screenWidthDp < 600
+        val across = if (narrow) match else dp(if (wanted == 0 && !wide) 480 else 640)
+        return FrameLayout.LayoutParams(across, wrap, if (narrow) Gravity.BOTTOM else Gravity.CENTER)
+    }
+
+    private fun pageHigh(): Int = dp(if (wide) 460 else 620)
+
+    /** The screen goes; the sign-in itself goes on and has its window again on the next screen. */
+    fun destroy() = dismiss()
+
+    private fun dismiss() {
+        shown = ""
+        card = null
+        dialog?.let { runCatching { it.dismiss() } }
+        dialog = null
+    }
+    // ---- the window
+
+    private fun show(content: View, animate: Boolean) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val host = card ?: window()
+        val old = host.getChildAt(host.childCount - 1)
+        for (i in host.childCount - 2 downTo 0) host.removeViewAt(i)
+        host.addView(content, FrameLayout.LayoutParams(match, wrap))
+        if (old == null) return
+        if (!animate) { host.removeView(old); return }
+        old.animate().alpha(0f).setDuration(Motion.OUT_MS).withEndAction { host.removeView(old) }.start()
+        content.alpha = 0f
+        content.translationX = dp(24).toFloat()
+        content.animate().alpha(1f).translationX(0f).setDuration(Motion.PAGE_MS).setInterpolator(Motion.EASE).start()
+    }
+
+    private fun window(): FrameLayout {
+        val host = FrameLayout(activity).apply {
+            background = RoundDrawable(Ui.SURFACE, 0, 0f, dp(26).toFloat())
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) = outline.setRoundRect(0, 0, view.width, view.height, dp(26).toFloat())
+            }
+            clipToOutline = true
+            isClickable = true
+        }
+        card = host
+        val root = FrameLayout(activity).apply {
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            addView(host, cardLp())
+        }
+        dialog = Dialog(activity).apply {
+            setOwnerActivity(activity)
+            if (wanted == 0) window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            setContentView(root)
+            setCanceledOnTouchOutside(false)  // a stray touch must not throw a half typed sign-in away
+            setOnKeyListener { _, code, e ->
+                if (code != KeyEvent.KEYCODE_BACK) return@setOnKeyListener false
+                if (e.action == KeyEvent.ACTION_UP && !e.isCanceled) {
+                    close()
+                }
+                true
+            }
+            window?.apply {
+                setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                // As large as the screen between the system's bars, and above the keyboard when that comes up.
+                setLayout(match, match)
+                @Suppress("DEPRECATION")
+                setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN)
+                addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND or WindowManager.LayoutParams.FLAG_SECURE)
+                setDimAmount(0.62f)
+                setWindowAnimations(0)
+                PadNav.watch(this, activity)
+            }
+            show()
+            window?.decorView?.let { v -> v.post { v.windowInsetsController?.hide(WindowInsets.Type.statusBars()) } }
+        }
+        host.alpha = 0f
+        host.translationY = dp(48).toFloat()
+        host.animate().alpha(1f).translationY(0f).setDuration(Motion.PAGE_MS).setInterpolator(Motion.EASE).start()
+        return host
+    }
+
+    /** The upper line of the window: what it is, or [address] with a lock before it, and the cross. */
+    private fun head(title: String, address: TextView? = null): View = LinearLayout(activity).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        if (address != null) {
+            addView(ImageView(activity).apply { setImageDrawable(IconDrawable(Icon.LOCK, Ui.MUTED)) }, LinearLayout.LayoutParams(dp(18), dp(18)).apply { rightMargin = dp(8) })
+            addView(address, LinearLayout.LayoutParams(0, wrap, 1f))
+        } else addView(TextView(activity).apply {
+            text = title
+            setTextColor(Ui.TEXT)
+            textSize = 21f
+            typeface = Ui.BOLD
+        }, LinearLayout.LayoutParams(0, wrap, 1f))
+        addView(ui.iconButton(Icon.CLOSE, Ui.TEXT) { close() }.apply { contentDescription = str(R.string.close) },
+            LinearLayout.LayoutParams(dp(40), dp(40)).apply { leftMargin = dp(8) })
+    }
+
+    /** A window of rows; it scrolls when the keyboard leaves too little room. */
+    private fun sheet(title: String, fill: LinearLayout.() -> Unit): View = ScrollView(activity).apply {
+        isVerticalScrollBarEnabled = false
+        addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(16), dp(16), dp(20))
+            addView(head(title))
+            addView(LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, 0, dp(4), 0)
+                fill()
+            }, LinearLayout.LayoutParams(match, wrap))
+        })
+    }
+
+    private fun lp(top: Int, height: Int = wrap) = LinearLayout.LayoutParams(match, height).apply { topMargin = dp(top) }
+
+    /** What went wrong, in red, with the store's own log a tap away. */
+    private fun trouble(text: String, title: String, details: () -> String): View = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        background = RoundDrawable(Ui.DANGER_SOFT, 0, 0f, dp(16).toFloat())
+        setPadding(dp(14), dp(10), dp(14), dp(12))
+        addView(ui.body(text, Ui.DANGER, 13.5f).apply { setPadding(0, 0, 0, 0) })
+        addView(TextView(activity).apply {
+            this.text = str(R.string.details_2)
+            setTextColor(Ui.TEXT)
+            textSize = 13f
+            typeface = Ui.MEDIUM
+            setPadding(0, dp(6), 0, 0)
+            setOnClickListener { AlertDialog.Builder(activity).setTitle(title).setMessage(details().ifEmpty { "-" }).setPositiveButton("OK", null).show() }
+        })
+    }
+
+    private fun waiting(text: String): View = LinearLayout(activity).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(64)
+        addView(ProgressBar(activity).apply {
+            isIndeterminate = true
+            indeterminateTintList = ColorStateList.valueOf(Ui.ACCENT)
+        }, LinearLayout.LayoutParams(dp(32), dp(32)))
+        addView(ui.body(text, Ui.TEXT, 15f).apply { setPadding(0, 0, 0, 0) }, LinearLayout.LayoutParams(0, wrap, 1f).apply { leftMargin = dp(16) })
+    }
+
+    private fun cancel() = ui.ghost(str(R.string.cancel), Ui.TEXT) { close() }
+
+    // ---- Steam
+
+    private fun steam(): View = when (SteamStore.auth) {
+        SteamStore.Auth.WAIT_APP -> sheet(str(R.string.steam_is_waiting)) {
+            addView(waiting(str(R.string.approve_the_sign_in_in_the)), lp(12))
+            addView(cancel(), lp(16))
+        }
+        SteamStore.Auth.NEED_CODE -> code()
+        SteamStore.Auth.QR -> qr()
+        SteamStore.Auth.SIGNED_OUT -> form()
+        else -> sheet(str(R.string.sign_in_to_steam)) {
+            addView(waiting(SteamStore.busyText), lp(12))
+            addView(cancel(), lp(16))
+        }
+    }
+
+    private fun field(hint: String, type: Int, autofill: String): EditText = EditText(activity).apply {
+        this.hint = hint
+        setHintTextColor(Ui.MUTED)
+        setTextColor(Ui.TEXT)
+        textSize = 16f
+        inputType = InputType.TYPE_CLASS_TEXT or type
+        // A password field would take its own typeface.
+        typeface = Ui.REGULAR
+        isSingleLine = true
+        if (type and InputType.TYPE_TEXT_VARIATION_PASSWORD == InputType.TYPE_TEXT_VARIATION_PASSWORD &&
+            type and InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD != InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+            transformationMethod = android.text.method.PasswordTransformationMethod.getInstance()
+        background = RoundDrawable(Ui.BG_DEEP, Ui.LINE, dp(1).toFloat(), dp(16).toFloat())
+        setPadding(dp(16), 0, dp(16), 0)
+        setAutofillHints(autofill)
+        contentDescription = hint
+    }
+
+    private fun form(): View = sheet(str(R.string.sign_in_to_steam)) {
+        SteamStore.error?.let { addView(ui.body("Steam sign-in failed. Check your account, Steam Guard and connection.", Ui.DANGER, 14f), lp(12)) }
+        val name = field(str(R.string.account_name), InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+            View.AUTOFILL_HINT_USERNAME).apply {
+            setText(typedName.ifEmpty { SteamStore.account ?: "" })
+            imeOptions = EditorInfo.IME_ACTION_NEXT or EditorInfo.IME_FLAG_NO_FULLSCREEN
+            onText { typedName = it }
+        }
+        val password = field(str(R.string.password), InputType.TYPE_TEXT_VARIATION_PASSWORD, View.AUTOFILL_HINT_PASSWORD).apply {
+            imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_FULLSCREEN
+        }
+        val go = {
+            val n = name.text.toString().trim()
+            val p = password.text.toString()
+            when {
+                n.isEmpty() -> name.requestFocus()
+                p.isEmpty() -> password.requestFocus()
+                else -> { hideKeyboard(password); SteamStore.signInWithPassword(activity, n, p) }
+            }
+            Unit
+        }
+        password.setOnEditorActionListener { _, _, _ -> go(); true }
+        val words = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(name, lp(0, dp(54)))
+            addView(password, lp(10, dp(54)))
+            addView(ui.primary(str(R.string.sign_in_2)) { go() }, lp(14))
+        }
+        val byCode = { openSteamQr() }
+        if (!wide) {
+            addView(words, lp(14))
+            addView(ui.ghost(str(R.string.with_a_qr_code_from_another), Ui.TEXT) { byCode() }, lp(10))
+        } else addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(words, LinearLayout.LayoutParams(0, wrap, 1.25f))
+            addView(View(activity).apply { setBackgroundColor(Ui.LINE) }, LinearLayout.LayoutParams(dp(1).coerceAtLeast(1), match).apply { leftMargin = dp(20); rightMargin = dp(20) })
+            addView(LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(TextView(activity).apply {
+                    text = str(R.string.sign_in_with_a_qr_code)
+                    setTextColor(Ui.TEXT)
+                    textSize = 16f
+                    typeface = Ui.MEDIUM
+                })
+                addView(ui.body(str(R.string.qr_sign_in_note), Ui.MUTED, 13f))
+                addView(ui.ghost(str(R.string.show_the_code), Ui.TEXT) { byCode() }, lp(12))
+            }, LinearLayout.LayoutParams(0, match, 1f))
+        }, lp(14))
+        addView(ui.body(str(R.string.the_password_goes_to_steam_over), Ui.MUTED, 12.5f), lp(10))
+    }
+
+    private fun code(): View = sheet(str(R.string.steam_guard_code)) {
+        val wrong = SteamStore.codeWasWrong
+        addView(ui.body(if (SteamStore.codeMailedTo.isEmpty()) str(R.string.the_code_the_steam_app_shows)
+            else str(R.string.the_code_steam_mailed_to) + SteamStore.codeMailedTo, Ui.MUTED, 14f), lp(4))
+        val input = field("", InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, "2faAppOTPCode").apply {
+            contentDescription = str(R.string.steam_guard_code)
+            typeface = Ui.MONO
+            textSize = 30f
+            letterSpacing = 0.28f
+            gravity = Gravity.CENTER
+            filters = arrayOf(android.text.InputFilter.LengthFilter(8), android.text.InputFilter.AllCaps())
+            imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_FULLSCREEN
+            if (wrong) background = RoundDrawable(Ui.BG_DEEP, Ui.DANGER, dp(2).toFloat(), dp(16).toFloat())
+        }
+        val go = { if (input.text.toString().isNotBlank()) { hideKeyboard(input); SteamStore.submitCode(input.text.toString()) } }
+        input.setOnEditorActionListener { _, _, _ -> go(); true }
+        addView(input, lp(12, dp(66)))
+        if (wrong) addView(ui.body(str(R.string.that_code_did_not_fit_once), Ui.DANGER, 13.5f), lp(4))
+        addView(ui.row(cancel(), ui.primary(str(R.string.continue_text)) { go() }), lp(8))
+        input.post {
+            input.requestFocus()
+            activity.getSystemService(InputMethodManager::class.java)?.showSoftInput(input, 0)
+        }
+    }
+
+    private fun qr(): View = sheet(str(R.string.sign_in_with_a_qr_code)) {
+        // The address is not opened on this phone: the Steam app refuses a sign-in opened that way (tried, 0.1.34).
+        val note = ui.body(str(R.string.scan_the_code_with_the_steam), Ui.MUTED, 14f)
+        val back = ui.ghost(str(R.string.back_to_the_name_and_password), Ui.TEXT) { SteamStore.cancelSignIn() }
+        val side = dp(210)
+        val picture = ImageView(activity).apply {
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) = outline.setRoundRect(0, 0, view.width, view.height, dp(16).toFloat())
+            }
+            clipToOutline = true
+        }
+        SteamStore.qrUrl?.let { QrCode.encode(it) }?.let { code ->
+            val quiet = 4
+            val n = code.size + 2 * quiet
+            val bmp = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(Color.WHITE)
+            for (y in code.indices) for (x in code.indices) if (code[y][x]) bmp.setPixel(x + quiet, y + quiet, Color.BLACK)
+            picture.setImageBitmap(Bitmap.createScaledBitmap(bmp, side, side, false))
+            picture.contentDescription = str(R.string.sign_in_with_a_qr_code)
+        }
+        if (!wide) {
+            addView(note, lp(2))
+            addView(picture, LinearLayout.LayoutParams(side, side).apply { topMargin = dp(16); gravity = Gravity.CENTER_HORIZONTAL })
+            addView(back, lp(18))
+        } else addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(picture, LinearLayout.LayoutParams(side, side))
+            addView(LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(note)
+                addView(back, lp(16))
+            }, LinearLayout.LayoutParams(0, wrap, 1f).apply { leftMargin = dp(20) })
+        }, lp(6))
+    }
+
+    private fun hideKeyboard(v: View) {
+        activity.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(v.windowToken, 0)
+    }
+}

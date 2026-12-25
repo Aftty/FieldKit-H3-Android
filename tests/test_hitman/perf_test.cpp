@@ -1,0 +1,424 @@
+// The arithmetic behind the stage=performance and stage=memory lines, and the thermal steps: known frames in, known lines
+// out. Without the game, a phone or a GPU. Built by run_hitman_profile_test.py.
+
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <regex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "core/frame_times.hpp"
+#include "core/logger.hpp"
+#include "core/startup_trace.hpp"
+#include "core/thermal_steps.hpp"
+#include "game/perf_report.hpp"
+#include "graphics/metal/render_policy.hpp"
+
+namespace machlator {
+void log_msg(LogLevel, const char*, const char*, ...) {}
+}  // namespace machlator
+
+using namespace machlator;
+
+static int g_failed = 0;
+#define CHECK(c) \
+    do { \
+        if (!(c)) { \
+            std::printf("FAIL line %d: %s\n", __LINE__, #c); \
+            ++g_failed; \
+        } \
+    } while (0)
+static bool near(double a, double b, double tol = 0.06) { return std::fabs(a - b) <= tol; }
+
+constexpr int64_t kMs = 1'000'000;
+
+static perf::Counts counts_of(std::initializer_list<std::pair<double, int>> frames) {
+    perf::Histogram h;
+    for (const auto& [ms, n] : frames) {
+        for (int i = 0; i < n; ++i) h.add(static_cast<int64_t>(ms * 1e6));
+    }
+    perf::Counts c;
+    h.read(c);
+    return c;
+}
+
+static void times() {
+    // Ninety-nine frames of 16.6 ms and one of 100: the average hardly moves, the low one per cent is that frame.
+    const perf::Summary s = perf::summarize(counts_of({{16.62, 99}, {100.5, 1}}));
+    CHECK(s.frames == 100 && s.gaps == 0);
+    CHECK(near(s.avg_ms, (99 * 16.62 + 100.5) / 100, 0.01));
+    CHECK(near(s.p50_ms, 16.65) && near(s.p95_ms, 16.65) && near(s.p99_ms, 16.65));
+    CHECK(near(s.max_ms, 105.0) && near(s.low1_fps, 1000.0 / 105.0, 0.01));
+    CHECK(near(s.near_median_pct, 99.0, 0.01));
+    // An even 30 fps.
+    const perf::Summary e = perf::summarize(counts_of({{33.33, 300}}));
+    CHECK(near(e.p95_ms, 33.35) && near(e.p99_ms, 33.35) && near(e.low1_fps, 1000.0 / 33.35, 0.01) && near(e.near_median_pct, 100));
+    // Five of a hundred: the 95th percentile is still the usual frame, the 99th is not.
+    const perf::Summary f = perf::summarize(counts_of({{8.33, 95}, {40.0, 5}}));
+    CHECK(near(f.p95_ms, 8.35) && near(f.p99_ms, 40.05));
+    // A loading screen is no frame, and nothing is made up without one.
+    const perf::Summary g = perf::summarize(counts_of({{2500.0, 3}, {10.0, 1}}));
+    CHECK(g.frames == 1 && g.gaps == 3 && near(g.avg_ms, 10.0, 0.01));
+    CHECK(perf::summarize(perf::Counts{}).frames == 0 && perf::summarize(perf::Counts{}).low1_fps == 0);
+    // The ends of the scale.
+    CHECK(perf::step_of(-5) == 0 && perf::step_of(0) == 0 && perf::step_of(99'999'999) == 999 && perf::step_of(100 * kMs) == 1000);
+    CHECK(perf::step_of(999 * kMs) == perf::kSteps - 1 && perf::step_of(INT64_MAX) == perf::kSteps - 1);
+    // A window is the difference of two readings, also where a counter wraps.
+    perf::Counts a, b;
+    a.n[3] = 0xFFFFFFFE, b.n[3] = 2;
+    a.frames = 10, b.frames = 14;
+    CHECK(b.since(a).n[3] == 4 && b.since(a).frames == 4);
+    // Written by one thread and read by another.
+    perf::Histogram h;
+    std::thread w([&h] {
+        for (int i = 0; i < 100000; ++i) h.add(16 * kMs);
+    });
+    perf::Counts c;
+    for (int i = 0; i < 50; ++i) h.read(c);
+    w.join();
+    h.read(c);
+    CHECK(c.frames == 100000 && perf::summarize(c).frames == 100000);
+}
+
+static void rendering() {
+    using namespace gfx::metal::render_policy;
+    CHECK(Policy{}.use_pass_history(true));  // non-HITMAN
+    CHECK(!hitman("", "").use_pass_history(true));
+    CHECK(hitman("0", "bad").use_pass_history(true));
+    CHECK(!hitman("0", "").use_pass_history(false));
+    CHECK(hitman("1", "soft").filter == Filter::soft);
+    CHECK(hitman("1", "fast").filter == Filter::fast);
+    CHECK(hitman("1", "bad").filter == Filter::game);
+    const auto proxy = capped_view(2, 0, 1);
+    CHECK(proxy.omitted == 1 && proxy.skip == 2 && proxy.count == 1 && proxy.base == 0);
+    const auto mixed = capped_view(3, 1, 4);
+    CHECK(!mixed.omitted && mixed.skip == 2 && mixed.count == 2 && mixed.base == 0);
+    const auto nested = capped_view(mixed.skip, 3, 1);
+    CHECK(!nested.omitted && !nested.skip && nested.count == 1 && nested.base == 1);
+    const Sampling base{true, true, true, false, 0, 15, false, -1, 8};
+    auto s = base;
+    CHECK(!adjust(Filter::game, s) && s.bias == -1 && s.anisotropy == 8);
+    CHECK(adjust(Filter::soft, s) && s.mip_linear && s.bias == 0.5f && s.anisotropy == 8);
+    s.bias = 1;
+    CHECK(!adjust(Filter::soft, s) && s.bias == 1);
+    s = base;
+    CHECK(adjust(Filter::fast, s) && s.anisotropy == 2 && s.bias == -1 && !s.mip_linear);
+    CHECK(!adjust(Filter::fast, s));
+    for (const auto mode : {Filter::soft, Filter::fast}) {
+        s = base; s.comparison_or_reduction = true; CHECK(!adjust(mode, s));
+        s = base; s.normalized = false; CHECK(!adjust(mode, s));
+        s = base; s.linear = false; CHECK(!adjust(mode, s));
+        s = base; s.tiled = false; CHECK(!adjust(mode, s));
+        s = base; s.max_lod = 0.25f; CHECK(!adjust(mode, s));
+        s = base; s.min_lod = s.max_lod; CHECK(!adjust(mode, s));
+    }
+}
+
+static void where() {
+    using perf::held_by;
+    const auto is = [](const perf::WhereFacts& f, const char* what) { return std::string(held_by(f)) == what; };
+    CHECK(is({}, "unknown"));
+    CHECK(is({.frame_ms = 17.28, .limit_ms = 1.06, .gpu_wait_ms = 6.57, .gpu_busy_pct = 95,
+              .top_thread_pct = 48, .effective_limit = 120}, "gpu"));
+    CHECK(is({.frame_ms = 17.28, .limit_ms = 1.06, .gpu_busy_pct = 95, .effective_limit = 60}, "limit"));
+    CHECK(is({.frame_ms = 33.3, .limit_ms = 12, .gpu_busy_pct = 95, .top_thread_pct = 99}, "limit"));
+    CHECK(is({.frame_ms = 33.3, .limit_ms = 1, .gpu_busy_pct = 95, .top_thread_pct = 99}, "gpu"));
+    CHECK(is({.frame_ms = 33.3, .gpu_busy_pct = 60, .top_thread_pct = 97}, "cpu_thread"));
+    CHECK(is({.frame_ms = 16.6, .image_wait_ms = 8, .gpu_busy_pct = 60, .top_thread_pct = 50}, "display"));
+    CHECK(is({.frame_ms = 16.6, .gpu_wait_ms = 8, .gpu_busy_pct = 60, .top_thread_pct = 50}, "gpu_wait"));
+    CHECK(is({.frame_ms = 16.6, .gpu_busy_pct = 60, .top_thread_pct = 50}, "mixed"));
+    CHECK(is({.frame_ms = 16.6}, "unknown"));  // neither processor's load is known: not "mixed"
+}
+
+static void scene() {
+    perf::SceneSizes s;
+    CHECK(s.take().w == 0);
+    s.add(960, 540, 900), s.add(480, 270, 90), s.add(0, 540, 1000), s.add(960, 540, 10);
+    perf::SceneSizes::Top t = s.take();
+    CHECK(t.w == 960 && t.h == 540 && near(t.share_pct, 91.0));
+    s.add(1280, 720, 5);
+    t = s.take();
+    CHECK(t.w == 1280 && t.h == 720 && near(t.share_pct, 100));  // since the last look
+    CHECK(s.take().w == 0);
+    for (uint32_t i = 1; i <= 40; ++i) s.add(i, i, 1);  // more sizes than places: the rest is left out, nothing breaks
+    CHECK(s.take().w != 0);
+}
+
+// What the launcher's reader takes (FieldNativeLog.kt): "stage=" and printable characters, 256 at most, each key once.
+static bool reads(const std::string& l) {
+    static const std::regex kLine("stage=[ -~]{1,250}");
+    if (!std::regex_match(l, kLine) || l.size() > trace::kMaxText) return false;
+    std::set<std::string> keys;
+    size_t at = 0;
+    while (at <= l.size()) {
+        const size_t end = std::min(l.find(' ', at), l.size());
+        const std::string part = l.substr(at, end - at);
+        const size_t eq = part.find('=');
+        if (eq == std::string::npos || eq == 0 || eq + 1 == part.size() || !keys.insert(part.substr(0, eq)).second) return false;
+        at = end + 1;
+    }
+    return true;
+}
+static std::string value(const std::vector<std::string>& lines, const std::string& check, const std::string& key) {
+    for (const std::string& l : lines) {
+        if (l.rfind("stage=performance check=" + check + " ", 0) != 0) continue;
+        const size_t at = l.find(" " + key + "=");
+        if (at == std::string::npos) return "(no key)";
+        const size_t from = at + key.size() + 2;
+        return l.substr(from, l.find(' ', from) - from);
+    }
+    return "(no line)";
+}
+
+static void lines() {
+    using game::performance_lines;
+    game::PerfSample a, b;
+    a.f.now_ns = 1'000 * kMs;
+    b.f.now_ns = a.f.now_ns + 30'000 * kMs;
+    CHECK(performance_lines("30s", a, b, {}, true).empty());  // no frame, no lines: the game is paused
+
+    // Synthetic replay of a 540p Turnip window. Many skipped draws at load, none since.
+    {
+        auto before = a, after = b;
+        before.f.draws_skipped = after.f.draws_skipped = 529;
+        after.game = after.shown = counts_of({{17.28, 1738}});
+        after.f.limit_ns = 1'060'000ull * 1738;
+        after.f.gpu_wait_ns = 6'570'000ull * 1738;
+        after.f.gpu_busy_ns = 16'400'000ull * 1738;
+        after.f.fps_limit = 120;
+        auto replay = performance_lines("30s", before, after, {.top_thread_pct = 48}, true);
+        CHECK(value(replay, "frame", "held_by") == "gpu");
+        CHECK(value(replay, "frame", "fps") == "57.9" && value(replay, "gpu", "busy_pct") == "95");
+        CHECK(value(replay, "render", "skipped") == "0" && value(replay, "cache", "draws_skipped") == "529");
+        after.f.thermal_cap_fps = 60;
+        replay = performance_lines("30s", before, after, {}, true);
+        CHECK(value(replay, "frame", "held_by") == "limit");
+    }
+
+    // Thirty seconds of the picture the phone showed: 960x540 held to 30 fps.
+    b.game = b.shown = counts_of({{33.33, 890}, {41.0, 10}});
+    b.f.limit_ns = 900 * 12 * static_cast<uint64_t>(kMs);
+    b.f.gpu_busy_ns = 900 * 18 * static_cast<uint64_t>(kMs);
+    b.f.command_buffers = 2700, b.f.draws = 900 * 1800, b.f.shown = 900, b.f.fps_limit = 30;
+    a.process_cpu_ns = 5, b.process_cpu_ns = 5 + 75'000 * static_cast<uint64_t>(kMs);
+    b.f.shaders_cached = 900, b.f.shaders_new = 100;
+    b.f.thermal_headroom = NAN;
+    a.f.draws_skipped = 509; b.f.draws_skipped = 529;
+    a.f.pipeline_waits = 8; b.f.pipeline_waits = 10;
+    a.f.pipeline_wait_ns = 32 * kMs; b.f.pipeline_wait_ns = 35 * kMs;
+    b.f.draws_deferred = 42;
+    b.f.complete_draws = b.f.async_build = true;
+    b.f.filter_mode = "soft"; b.f.changed_samplers = 7;
+    game::PerfExtra x;
+    x.top_thread = "render", x.top_thread_pct = 54;
+    x.scene = {960, 540, 80};
+    std::vector<std::string> l = performance_lines("30s", a, b, x, true);
+    CHECK(l.size() == 12);
+    CHECK(value(l, "render", "skipped") == "20" && value(l, "cache", "draws_skipped") == "529");
+    CHECK(value(l, "render", "waits") == "2" && value(l, "render", "wait_ms") == "3.0");
+    CHECK(value(l, "render", "deferred") == "42" && value(l, "render", "samplers_run") == "7");
+    CHECK(value(l, "render", "complete") == "on" && value(l, "render", "filter") == "soft");
+    for (const std::string& one : l) CHECK(reads(one));
+    CHECK(value(l, "frame", "fps") == "29.9" && value(l, "frame", "out_fps") == "29.9" && value(l, "frame", "limit") == "30");
+    CHECK(value(l, "frame", "held_by") == "limit" && value(l, "frame", "frames") == "900");
+    CHECK(value(l, "cpu", "cores") == "2.50" && value(l, "cpu", "top") == "render" && value(l, "cpu", "thread_ms") == "unsupported");
+    CHECK(value(l, "gpu", "busy_pct") == "54" && value(l, "gpu", "basis") == "queue" && value(l, "gpu", "submits") == "3.0");
+    CHECK(value(l, "gpu", "clock") == "unsupported");  // no app may read it: said, not guessed
+    CHECK(value(l, "thermal", "status") == "unsupported" && value(l, "thermal", "headroom") == "unsupported" && value(l, "thermal", "cap") == "off");
+    CHECK(value(l, "cache", "shader_hit_pct") == "90.0" && value(l, "cache", "pipeline_hit_pct") == "unsupported");
+    CHECK(value(l, "upscale", "kind") == "none" && value(l, "upscale", "scene") == "960x540" && value(l, "upscale", "drawable") == "unsupported");
+    CHECK(value(l, "framegen", "state") == "off" && value(l, "framegen", "factor") == "0");
+    CHECK(performance_lines("10min", a, b, {}, false).size() == 4);
+
+    // Twice as many pictures shown as the game made: the two rates stay apart.
+    b.shown = counts_of({{16.66, 1800}});
+    b.f.frame_gen = 2, b.f.generated_by_runtime = 900, b.f.thermal_cap_fps = 45, b.f.thermal_status = 2, b.f.thermal_headroom = 0.91f;
+    b.f.temporal = 900, b.f.upscaler = 2, b.f.temporal_reset = 1;
+    b.f.temporal_inputs = perf::kUpscaleDepth | perf::kUpscaleMotion | perf::kUpscaleJitter;
+    b.f.upscale_in_w = 640, b.f.upscale_in_h = 360, b.f.upscale_out_w = 960, b.f.upscale_out_h = 540;
+    l = performance_lines("30s", a, b, x, true);
+    CHECK(value(l, "frame", "fps") == "29.9" && value(l, "frame", "out_fps") == "60.0");
+    CHECK(value(l, "framegen", "state") == "runtime" && value(l, "framegen", "generated") == "900");
+    CHECK(value(l, "upscale", "by") == "fsr3.1" && value(l, "upscale", "in") == "640x360" && value(l, "upscale", "inputs") == "depth+motion+jitter");
+    CHECK(value(l, "thermal", "status") == "moderate" && value(l, "thermal", "cap") == "45");
+
+    // The longest lines a day of play could make are still read whole.
+    perf::Facts big = b.f;
+    const uint64_t day = 86'400'000 * static_cast<uint64_t>(kMs), many = 99'999'999;
+    big.now_ns = static_cast<int64_t>(day);
+    for (uint64_t* p : {&big.gpu_wait_ns, &big.late_start_ns, &big.limit_ns, &big.image_wait_ns, &big.queue_lock_ns, &big.wait_completed_ns,
+                        &big.present_thread_cpu_ns, &big.gpu_busy_ns, &big.gpu_timestamp_ns, &big.present_call_ns, &big.latency_ns,
+                        &big.shader_ns, &big.pipeline_ns, &big.pipeline_wait_ns}) *p = day;
+    for (uint64_t* p : {&big.shown, &big.present_failed, &big.queue_lock_waits, &big.wait_completed, &big.present_thread_frames,
+                        &big.command_buffers, &big.draws, &big.dispatches, &big.render_passes, &big.render_passes_split,
+                        &big.shaders_cached, &big.shaders_new, &big.pipelines_cached, &big.pipelines_new, &big.pipeline_waits,
+                        &big.draws_skipped, &big.staging_new, &big.staging_reused, &big.temporal, &big.temporal_reset,
+                        &big.generated_by_game, &big.generated_left_out}) *p = many;
+    big.temporal_inputs = 127, big.upscaler = 6, big.fps_limit = 120, big.thermal_status = 5;
+    big.upscale_in_w = big.upscale_in_h = big.upscale_out_w = big.upscale_out_h = big.drawable_w = big.drawable_h = 16384;
+    big.screen_w = big.screen_h = 16384, big.present_upscaler = 2, big.hdr_output = true;
+    big.paced_ns = 33 * kMs, big.refresh_ns = 8 * kMs;
+    game::PerfSample c;
+    c.f = big;
+    c.game = c.shown = b.game;
+    c.process_cpu_ns = day * 8;
+    a.process_cpu_ns = 1;
+    x.top_thread = std::string(24, 'w'), x.top_thread_pct = 100, x.scene = {16384, 16384, 100};
+    for (const char* span : {"600s", "30min"}) {
+        for (const std::string& one : performance_lines(span, a, c, x, true)) {
+            if (!reads(one)) std::printf("  %zu: %s\n", one.size(), one.c_str());
+            CHECK(reads(one));
+        }
+    }
+}
+
+static void passes() {
+    using game::pass_lines;
+    CHECK(pass_lines({}, 1).empty());
+    std::vector<std::string> l = pass_lines({{"TemporalAA_Resolve", 'c', 960, 540, 1}, {"bloom down", 'd', 480, 270, 3}, {"tonemap", 'd', 960, 540, 1}}, 77);
+    CHECK(l.size() == 1 && reads(l[0]));
+    CHECK(l[0] == "stage=graphics check=passes part=1/1 frame=77 smoothing=TemporalAA_Resolve listed=3/3 "
+                  "names=c.TemporalAA_Resolve,bloom_down*3,tonemap");
+    CHECK(pass_lines({{"tonemap", 'd', 1, 1, 1}}, 1)[0].find(" smoothing=none ") != std::string::npos);
+    std::vector<perf::PicturePass> many(160, {std::string(300, 'x') + "\n ", 'c', 1, 1, 4'000'000'000u});
+    many.back().name = "history_blend";  // past what the lines have room for, and still found
+    l = pass_lines(many, ~0ull);
+    CHECK(l.size() == 4);
+    for (const std::string& one : l) CHECK(reads(one) && one.find("smoothing=history_blend") != std::string::npos);
+    CHECK(pass_lines({{"", 'd', 1, 1, 1}}, 1).size() == 1 && reads(pass_lines({{"", 'd', 1, 1, 1}}, 1)[0]));
+}
+
+static void growth() {
+    game::GrowthWatch leak, cache;
+    game::GrowthWatch::Result r, s;
+    for (uint64_t i = 1; i <= 5; ++i) {
+        r = leak.add(1000 + 50 * i);
+        CHECK(!r.full && !r.every_time);  // too early to say
+    }
+    r = leak.add(1300);
+    CHECK(r.full && r.every_time && r.first == 1050 && r.last == 1300);
+    r = leak.add(1300);  // one window that did not rise
+    CHECK(r.full && !r.every_time && r.first == 1100);
+    for (const uint64_t low : {1000, 1400, 1100, 1450, 1050, 1500, 1020}) s = cache.add(low);
+    CHECK(s.full && !s.every_time);
+}
+
+static void thermal() {
+    constexpr int64_t kS = 1'000'000'000;
+    ThermalSteps t;
+    int64_t now = 0;
+    CHECK(t.step(0.5f, now) == 0 && t.step(NAN, now) == 0);
+    CHECK(t.step(0.80f, now += 2 * kS) == 60);
+    CHECK(t.step(0.78f, now += 60 * kS) == 60);  // still warm: no jumping back and forth
+    CHECK(t.step(0.92f, now += 2 * kS) == 45);
+    CHECK(t.step(1.05f, now += 2 * kS) == 30);
+    CHECK(t.step(NAN, now += 60 * kS) == 30);    // not known: as it was
+    CHECK(t.step(0.40f, now += 2 * kS) == 45);   // one step at a time ...
+    CHECK(t.step(0.40f, now += 2 * kS) == 45);   // ... and not at once
+    CHECK(t.step(0.40f, now += 20 * kS) == 60);
+    CHECK(t.step(0.40f, now += 20 * kS) == 0);
+    ThermalSteps jump;  // straight to the last one
+    CHECK(jump.step(0.99f, 5) == 30 && jump.cap() == 30);
+    CHECK(jump.step(0.10f, 10) == 30);
+}
+
+// A frame as the game makes them: shadows, a depth pass, the G-buffer, light, the scene, post-processing, the interface.
+static perf::GpuUnit unit(perf::UnitKind kind, uint32_t colours, bool depth, uint32_t w, uint32_t h, uint32_t draws, double at,
+                          double ms, uint32_t chunk = 0, uint64_t id = 0) {
+    perf::GpuUnit u;
+    u.kind = kind, u.colours = static_cast<uint8_t>(colours), u.depth = depth, u.w = w, u.h = h, u.draws = draws;
+    u.chunk = chunk, u.id = id, u.begin_ns = at * 1e6, u.end_ns = (at + ms) * 1e6;
+    return u;
+}
+static void gpu_units() {
+    using perf::GpuClass, perf::UnitKind;
+    const auto frame = [] {
+        std::vector<perf::GpuBuffer> f(2);
+        f[0].begin_ns = 0, f[0].end_ns = 20e6;
+        f[0].units = {unit(UnitKind::kPass, 0, true, 2048, 2048, 300, 0, 3), unit(UnitKind::kPass, 0, true, 1280, 720, 200, 3, 1),
+                      unit(UnitKind::kPass, 4, true, 1280, 720, 900, 4.5, 6),  // 0.5 ms of barriers before it
+                      unit(UnitKind::kDispatch, 0, false, 1280, 720, 1, 12, 4, 1, 0xabc), unit(UnitKind::kCopy, 0, false, 0, 0, 0, 16, 1, 1),
+                      unit(UnitKind::kPass, 1, false, 640, 360, 1, 17, 1, 1, 0x123)};
+        f[1].begin_ns = 22e6, f[1].end_ns = 40e6;  // 2 ms with nothing of the game's
+        f[1].units = {unit(UnitKind::kPass, 1, true, 1280, 720, 400, 22, 8), unit(UnitKind::kDispatch, 0, false, 640, 360, 1, 30, 2),
+                      unit(UnitKind::kPass, 1, false, 1920, 1080, 1, 32, 3, 0, 0x123), unit(UnitKind::kPass, 1, false, 1920, 1080, 60, 35, 2)};
+        return f;
+    };
+    perf::GpuFrames sum;
+    CHECK(sum.take().frames == 0);
+    for (int i = 0; i < 2; ++i) {
+        auto f = frame();
+        sum.add(f, 1920, 1080);
+        const GpuClass want[2][6] = {{GpuClass::kShadow, GpuClass::kDepth, GpuClass::kGbuffer, GpuClass::kCompute, GpuClass::kCopy, GpuClass::kScreen},
+                                     {GpuClass::kScene, GpuClass::kPostCompute, GpuClass::kPost, GpuClass::kUi}};
+        for (size_t b = 0; b < 2; ++b) {
+            for (size_t u = 0; u < f[b].units.size(); ++u) CHECK(f[b].units[u].cls == want[b][u]);
+        }
+    }
+    perf::GpuReport r = sum.take();
+    CHECK(sum.take().frames == 0 && r.frames == 2 && near(r.span_ns, 80e6, 1) && r.cuts == 2);
+    CHECK(near(r.cut_ns, 3e6, 1) && near(r.outside_ns, 4e6, 1));  // 10.5 -> 12, 20 -> 22, both frames
+    CHECK(near(r.gap_ns, 2 * (0.5 + 2 + 3) * 1e6, 1));            // before the G-buffer and at both ends
+    double all = r.gap_ns + r.cut_ns + r.outside_ns;
+    for (const double ns : r.class_ns) all += ns;
+    CHECK(near(all, r.span_ns, 1));  // nothing is lost and nothing counted twice
+    CHECK(r.top.size() == 10 && r.top[0].unit.cls == GpuClass::kScene && r.top[0].n == 2 && near(r.top[0].ns, 16e6, 1));
+
+    CHECK(game::gpu_pass_lines("30s", {}).empty());  // off: no line
+    r.state = perf::GpuReport::State::kUnsupported;
+    std::vector<std::string> l = game::gpu_pass_lines("30s", r);
+    CHECK(l.size() == 1 && l[0] == "stage=performance check=gpu_pass span=30s basis=unsupported");
+    r.state = perf::GpuReport::State::kOn;
+    r.every = 16;
+    l = game::gpu_pass_lines("30s", r, 3);
+    CHECK(l.size() == 4);  // the classes fit in one line here
+    CHECK(l[0] == "stage=performance check=gpu_pass span=30s basis=timestamps every=16 frames=2 span_ms=40.00 shadow=3.00 depth=1.00 "
+                  "gbuffer=6.00 scene=8.00 screen=1.00 post=3.00 ui=2.00 compute=4.00 post_compute=2.00 copy=1.00 between=9.00");
+    CHECK(l[1] == "stage=performance check=gpu_pass span=30s top=1 class=scene ms=8.00 times=1.0 size=1280x720 colours=1 depth=1 draws=400 id=many");
+    CHECK(l[3] == "stage=performance check=gpu_pass span=30s top=3 class=compute ms=4.00 times=1.0 size=1280x720 draws=1 id=000000000abc");
+    // The largest line there can be still fits, in two parts.
+    perf::GpuReport full = r;
+    full.span_ns = 2e9;
+    for (size_t i = 0; i < static_cast<size_t>(GpuClass::kCount); ++i) full.class_n[i] = 1, full.class_ns[i] = 1e9;
+    const std::vector<std::string> two = game::gpu_pass_lines("600s", full, 0);
+    CHECK(two.size() == 2 && two[1].find(" part=2 ") != std::string::npos && two[1].find(" between=") != std::string::npos);
+    l.insert(l.end(), two.begin(), two.end());
+    for (const std::string& one : l) CHECK(one.size() <= trace::kMaxText);
+
+    game::PerfSample a, b;
+    a.f.now_ns = 0, b.f.now_ns = 1'000'000'000;
+    b.game = counts_of({{40, 25}});
+    b.f.event_cuts = 50, b.f.event_uncut = 25, b.f.event_joined = 25, b.f.event_stood = 50, b.f.event_held_ns = 25 * 2'000'000;
+    b.f.barriers = 2500, b.f.barriers_wide = 1000, b.f.compute_joined = 100;
+    b.f.att_load_bytes = 25ull << 20, b.f.att_store_bytes = 50ull << 20, b.f.att_late_bytes = 25ull << 19;
+    game::PerfExtra x;
+    const auto find = [&](const char* check) {
+        for (const std::string& one : game::performance_lines("30s", a, b, x, true)) {
+            if (one.find(std::string("check=") + check + " ") != std::string::npos) return one;
+        }
+        return std::string();
+    };
+    CHECK(find("gpu_sync") == "stage=performance check=gpu_sync span=30s cuts=2.00 uncut=1.00 joined=1.00 stood=2.00 held_ms=2.00 "
+                              "barriers=100.0 wide=40.0 compute_joined=4.0 passes_joined=0.0 gap_ms=unsupported cut_ms=unsupported outside_ms=unsupported");
+    CHECK(find("bandwidth") == "stage=performance check=bandwidth span=30s basis=attachments load=1.0 clear=0.0 store=2.0 dropped=0.0 "
+                               "store_unnamed=0.5 copies=0.0 sampled=unsupported counters=unsupported unit=MiB");
+    x.gpu = r;
+    CHECK(find("gpu_sync").ends_with("gap_ms=5.50 cut_ms=1.50 outside_ms=2.00"));
+}
+
+int main() {
+    times();
+    gpu_units();
+    where();
+    rendering();
+    scene();
+    lines();
+    passes();
+    growth();
+    thermal();
+    if (g_failed == 0) std::printf("performance report: OK\n");
+    return g_failed != 0;
+}

@@ -1,0 +1,179 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(machlator LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+set(RUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../runtime")
+
+# CPU baseline of every library below, the same as ARCH_FLAGS in tools/build_apk.py (docs/runtime-audit.md, 3.8): LSE
+# atomics (ldadd / cas / swp) and LDAPR inline instead of the NDK's ARMv8.0 outline helpers (__aarch64_ldadd8_acq_rel
+# ...). The game binary itself needs ARMv8.5. add_compile_options reaches C, C++ and asm of the targets declared after it.
+add_compile_options(-march=armv8.2-a+lse+rcpc)
+
+# The source lists of the add_library() calls and of target_sources(machlator ...) below are the single description of
+# what goes into the native libraries: tools/build_apk.py (the build that produces every APK) reads them from this
+# file. Keep one source per line, either "${RUNTIME_DIR}/<path>" or a path relative to android-app/.
+#
+# add_library(machlator ...) is the core: it knows no game and links on its own (tools/build_apk.py --core-only checks
+# that). Game profiles (runtime/profiles/<id>/) are added by target_sources below; each registers itself with the core
+# (runtime/game/game_profile.hpp).
+add_library(machlator SHARED
+    src/main/cpp/jni_bridge.cpp
+    "${RUNTIME_DIR}/core/logger.cpp"
+    "${RUNTIME_DIR}/core/startup_trace.cpp"
+    "${RUNTIME_DIR}/core/heap_guard.cpp"
+    "${RUNTIME_DIR}/core/device_info.cpp"
+    "${RUNTIME_DIR}/core/trampoline_pool.cpp"
+    "${RUNTIME_DIR}/loader/macho_parser.cpp"
+    "${RUNTIME_DIR}/loader/symbol_resolver.cpp"
+    "${RUNTIME_DIR}/loader/tls_manager.cpp"
+    "${RUNTIME_DIR}/loader/macho_functions.cpp"
+    "${RUNTIME_DIR}/loader/macho_mapper.cpp"
+    "${RUNTIME_DIR}/loader/macho_unwind.cpp"
+    "${RUNTIME_DIR}/loader/dyld_compat.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_errno_fs.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_fts.cpp"
+    "${RUNTIME_DIR}/darwin/sd_reads.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_memory.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_threads.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_sync.cpp"
+    "${RUNTIME_DIR}/darwin/thread_placement.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_dispatch.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_sysctl_env.cpp"
+    "${RUNTIME_DIR}/darwin/playfab_party_stub.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_signals.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_crt.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_sqlite.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_tsd.cpp"
+    "${RUNTIME_DIR}/darwin/freed_memory.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_mach_host.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_commoncrypto.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_libsystem_ext.cpp"
+    "${RUNTIME_DIR}/darwin/libcxx_bridge.cpp"
+    "${RUNTIME_DIR}/darwin/libcxx_wide.cpp"
+    "${RUNTIME_DIR}/objc/objc_runtime.cpp"
+    "${RUNTIME_DIR}/frameworks/frameworks_core.cpp"
+    "${RUNTIME_DIR}/frameworks/frameworks_ext.cpp"
+    "${RUNTIME_DIR}/frameworks/zip_extract.cpp"
+    "${RUNTIME_DIR}/frameworks/code_signature.cpp"
+    "${RUNTIME_DIR}/frameworks/darwin_compat_shims.cpp"
+    "${RUNTIME_DIR}/frameworks/steam_bridge.cpp"
+    "${RUNTIME_DIR}/frameworks/steam_cloud.cpp"
+    "${RUNTIME_DIR}/frameworks/host_net_util.cpp"
+    "${RUNTIME_DIR}/frameworks/curl_shims.cpp"
+    "${RUNTIME_DIR}/frameworks/carbon_keylayout.cpp"
+    "${RUNTIME_DIR}/frameworks/core_haptics.cpp"
+    "${RUNTIME_DIR}/frameworks/iokit_hid.cpp"
+    "${RUNTIME_DIR}/frameworks/steam_input.cpp"
+    "${RUNTIME_DIR}/frameworks/av_media.cpp"
+    "${RUNTIME_DIR}/frameworks/av_objects.cpp"
+    "${RUNTIME_DIR}/frameworks/video_toolbox.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_libarchive.cpp"
+    "${RUNTIME_DIR}/frameworks/discord_stub.cpp"
+    "${RUNTIME_DIR}/audio/audio_shim.cpp"
+    "${RUNTIME_DIR}/media/game_recorder.cpp"
+    "${RUNTIME_DIR}/audio/audio_converter.cpp"
+    "${RUNTIME_DIR}/graphics/vulkan/vk_context.cpp"
+    "${RUNTIME_DIR}/graphics/vulkan/gpu_allocator.cpp"
+    "${RUNTIME_DIR}/graphics/vulkan/vk_dispatch.cpp"
+    "${RUNTIME_DIR}/graphics/vulkan/vk_driver_loader.cpp"
+    "${RUNTIME_DIR}/graphics/vulkan/gpu_turbo.cpp"
+    "${RUNTIME_DIR}/graphics/vulkan/mali_counters.cpp"
+    "${RUNTIME_DIR}/graphics/vulkan/perf_hint.cpp"
+    "${RUNTIME_DIR}/graphics/vulkan/device_report.cpp"
+    "${RUNTIME_DIR}/graphics/framegen/lsfg_host.cpp"
+    "${RUNTIME_DIR}/graphics/fsr4lite/fsr4lite_host.cpp"
+    "${RUNTIME_DIR}/graphics/nn/nn_vk.cpp"
+    "${RUNTIME_DIR}/graphics/mvk/mvk_direct.cpp"
+    "${RUNTIME_DIR}/graphics/mvk/set_fold.cpp"
+    "${RUNTIME_DIR}/graphics/mvk/pipeline_book.cpp"
+    "${RUNTIME_DIR}/graphics/mvk/late_pipelines.cpp"
+    "${RUNTIME_DIR}/graphics/metal/metal_shaders.cpp"
+    "${RUNTIME_DIR}/graphics/metal/metal_tess.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_decode.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_layout.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_const_hoist.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_rt_link.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_lower.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_lower_interface.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_lower_memory.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_lower_cfg.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_lower_ops.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_lower_textures.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_lower_builtins.cpp"
+    "${RUNTIME_DIR}/graphics/metal/spirv_relaxed.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_cfg_struct.cpp"
+    "${RUNTIME_DIR}/graphics/metal/msl_preprocess.cpp"
+    "${RUNTIME_DIR}/graphics/metal/msl_lexer.cpp"
+    "${RUNTIME_DIR}/graphics/metal/msl_parser.cpp"
+    "${RUNTIME_DIR}/graphics/metal/msl_to_air.cpp"
+    "${RUNTIME_DIR}/graphics/metal/constexpr_sampler.cpp"
+    "${RUNTIME_DIR}/graphics/metal/compile_governor.cpp"
+    "${RUNTIME_DIR}/graphics/metal/metal_runtime.cpp"
+    "${RUNTIME_DIR}/graphics/gl/gl_context.cpp"
+    "${RUNTIME_DIR}/graphics/gl/gl_entry.cpp"
+    "${RUNTIME_DIR}/game/cpu_profiler.cpp"
+    "${RUNTIME_DIR}/game/game_runner.cpp"
+    "${RUNTIME_DIR}/game/startup_watch.cpp"
+    "${RUNTIME_DIR}/game/program_image.cpp"
+    "${RUNTIME_DIR}/game/game_profile.cpp"
+    "${RUNTIME_DIR}/game/runner_markers.cpp"
+    "${RUNTIME_DIR}/game/call_redirect.cpp"
+    "${RUNTIME_DIR}/game/verified_patch.cpp"
+    "${RUNTIME_DIR}/game/cpu_compat.cpp"
+    "${RUNTIME_DIR}/game/stub_pool.cpp"
+    "${RUNTIME_DIR}/vfs/net_crypto.cpp"
+    "${RUNTIME_DIR}/vfs/net_client.cpp"
+    "${RUNTIME_DIR}/vfs/net_cache.cpp"
+    "${RUNTIME_DIR}/vfs/net_vfs.cpp"
+)
+
+# FieldKit loads a single profile, registered on startup.
+target_sources(machlator PRIVATE
+    "${RUNTIME_DIR}/profiles/hitman/hitman_profile.cpp"
+)
+
+target_include_directories(machlator PRIVATE "${RUNTIME_DIR}")
+# Nothing interposes the runtime's exported symbols (the guest binds through SymbolResolver, not ELF lookup), so
+# calls between them may be direct and inlined. No (Thin)LTO: top-level asm (objc_msgSend) references
+# mlr_objc_imp_cache / mlr_objc_lookup_imp by name, and LTO may internalize and rename such symbols.
+target_compile_options(machlator PRIVATE -fno-semantic-interposition)
+# Lock discipline checked at build time (runtime/core/thread_annotations.hpp).
+target_compile_options(machlator PRIVATE -Wthread-safety -D_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS)
+# No vulkan: entry points are loaded at run time (runtime/graphics/vulkan/vk_dispatch.hpp).
+target_link_libraries(machlator PRIVATE android dl aaudio mediandk log)
+# The runtime's own malloc calls pass the heap check first (runtime/core/heap_guard.cpp); as in tools/build_apk.py.
+target_link_options(machlator PRIVATE -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free -Wl,--wrap=posix_memalign -Wl,--wrap=malloc_usable_size -Wl,--wrap=getline)
+
+# Custom Vulkan driver hook (see docs/custom_drivers.md): -z global, no libc++.
+add_library(mlr_vkhook SHARED "${RUNTIME_DIR}/graphics/vulkan/vk_driver_hook.cpp")
+target_include_directories(mlr_vkhook PRIVATE "${RUNTIME_DIR}")
+target_compile_options(mlr_vkhook PRIVATE -fno-exceptions -fno-rtti -fvisibility=hidden -fvisibility-inlines-hidden)
+target_link_options(mlr_vkhook PRIVATE -nostdlib++ -Wl,-z,global)
+target_link_libraries(mlr_vkhook PRIVATE dl log)
+
+add_library(mlr_fsr4lite SHARED
+    "${RUNTIME_DIR}/third_party/fsr4lite/fsr412_lite.c"
+    "${RUNTIME_DIR}/third_party/fsr4lite/fsr4_qnn.c"
+    "${RUNTIME_DIR}/third_party/fsr4lite/fsr4lite_bridge.c"
+)
+set_target_properties(mlr_fsr4lite PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
+target_include_directories(mlr_fsr4lite PRIVATE "${RUNTIME_DIR}/third_party/fsr4lite")
+target_compile_options(mlr_fsr4lite PRIVATE -fvisibility=hidden -w -DNDEBUG)
+target_link_libraries(mlr_fsr4lite PRIVATE android dl log m)
+
+# SQLite (runtime/third_party/sqlite3/README.md): macOS's /usr/lib/libsqlite3.dylib for the games that use it. The
+# runtime opens it with dlopen and registers its functions (runtime/darwin/darwin_sqlite.cpp).
+add_library(mlr_sqlite3 SHARED
+    "${RUNTIME_DIR}/third_party/sqlite3/sqlite3.c"
+    "${RUNTIME_DIR}/third_party/sqlite3/mlr_sqlite_glue.c"
+)
+set_target_properties(mlr_sqlite3 PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
+target_compile_options(mlr_sqlite3 PRIVATE -w -DNDEBUG -include "${RUNTIME_DIR}/third_party/sqlite3/mlr_sqlite_config.h")
+target_link_libraries(mlr_sqlite3 PRIVATE dl log m)
+
+# The Steam host (SteamHostService.kt, process ":steam"): signs Valve's Android Steam client - downloaded by the player
+# from Valve's server, never in the APK - in with the launcher's session. Android side only: no runtime code, no game.
+add_library(mlr_steamhost SHARED "src/main/cpp/steam_host/steam_host.cpp")
+target_link_libraries(mlr_steamhost PRIVATE dl log)

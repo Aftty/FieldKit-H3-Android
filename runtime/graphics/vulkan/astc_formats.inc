@@ -1,0 +1,16 @@
+// All 2D ASTC LDR footprints. MLR_ASTC(Metal sRGB, Metal LDR, width, height).
+// Metal reserves 191 and 209. Do not derive the IDs from the Vulkan enum.
+MLR_ASTC(186, 204,  4,  4)
+MLR_ASTC(187, 205,  5,  4)
+MLR_ASTC(188, 206,  5,  5)
+MLR_ASTC(189, 207,  6,  5)
+MLR_ASTC(190, 208,  6,  6)
+MLR_ASTC(192, 210,  8,  5)
+MLR_ASTC(193, 211,  8,  6)
+MLR_ASTC(194, 212,  8,  8)
+MLR_ASTC(195, 213, 10,  5)
+MLR_ASTC(196, 214, 10,  6)
+MLR_ASTC(197, 215, 10,  8)
+MLR_ASTC(198, 216, 10, 10)
+MLR_ASTC(199, 217, 12, 10)
+MLR_ASTC(200, 218, 12, 12)

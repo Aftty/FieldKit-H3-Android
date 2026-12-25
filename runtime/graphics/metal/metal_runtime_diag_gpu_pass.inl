@@ -1,0 +1,287 @@
+// metal_runtime.cpp, part: GPU time of each pass, dispatch and blit encoder of one frame in kEvery (core/gpu_units.hpp says what
+// becomes of it), and what the render passes load and store.
+// Included by metal_runtime.cpp inside its anonymous namespace, at this point of the file: one translation unit,
+// so everything above in metal_runtime.cpp and its earlier parts is visible here (docs/runtime-audit.md,
+// phase 5: split without changing the compiled code).
+//
+// MACHLATOR_GPU_PASS_CHECK=1: on, one frame in 16; a larger number: one frame in so many. Off by default, and then a command
+// buffer without `gpu_marks` costs one test of a pointer at each unit. Apart from the launcher's performance diagnostics
+// (g_perf_diag, breadcrumb()), which also turn on much text and would change what is measured.
+//
+// A timestamp behind the bottom of the pipe makes Turnip wait until the GPU is idle (tu_CmdWriteTimestamp2 emits a WFI), so the
+// units of a measured frame do not overlap: its span can be longer than that of the frames between. Nothing waits on the CPU.
+namespace gpu_pass {
+constexpr uint32_t kSlots = 16384;    // a frame of 300 units takes 600
+constexpr size_t kMaxUnits = 2048;    // of one command buffer
+uint32_t g_every = 0;                 // 0 = off
+VkQueryPool g_pool = VK_NULL_HANDLE;  // null with g_every != 0: no timestamps on this queue
+double g_period_ns = 1.0;
+uint64_t g_mask = ~0ULL;
+std::atomic<uint32_t> g_next{0};
+
+std::mutex g_mtx;
+std::unordered_map<uint64_t, std::unique_ptr<GpuMarks>> g_submitted MLR_GUARDED_BY(g_mtx);  // by submit_seq
+std::vector<perf::GpuBuffer> g_frame MLR_GUARDED_BY(g_mtx);                                 // the one being put together
+uint64_t g_frame_no MLR_GUARDED_BY(g_mtx) = 0;
+uint64_t g_frame_t0 MLR_GUARDED_BY(g_mtx) = 0;
+perf::GpuFrames g_sum MLR_GUARDED_BY(g_mtx);
+
+bool timestamps(double& period_ns, uint64_t& mask) {
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(g_vk->physical_device(), &props);
+    uint32_t n = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(g_vk->physical_device(), &n, nullptr);
+    std::vector<VkQueueFamilyProperties> qf(n);
+    vkGetPhysicalDeviceQueueFamilyProperties(g_vk->physical_device(), &n, qf.data());
+    const uint32_t fam = g_vk->graphics_queue_family();
+    const uint32_t bits = fam < n ? qf[fam].timestampValidBits : 0;
+    if (bits == 0 || props.limits.timestampPeriod <= 0.0f) return false;
+    period_ns = props.limits.timestampPeriod;
+    mask = bits >= 64 ? ~0ULL : ((1ULL << bits) - 1);
+    return true;
+}
+
+// Once, with the device.
+void init(VkDevice dev) {
+    const char* v = std::getenv("MACHLATOR_GPU_PASS_CHECK");
+    const long n = v ? std::strtol(v, nullptr, 10) : 0;
+    if (n <= 0) return;
+    g_every = n == 1 ? 16 : static_cast<uint32_t>(std::min(n, 100000L));
+    VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qci.queryCount = kSlots;
+    if (!timestamps(g_period_ns, g_mask) || vkCreateQueryPool(dev, &qci, nullptr, &g_pool) != VK_SUCCESS) g_pool = VK_NULL_HANDLE;
+    MLR_LOGI(kTag, "GPU pass check: %s, one frame in %u", g_pool ? "on" : "no timestamps on this queue", g_every);
+}
+
+// Records a timestamp into `cmd` (outside a render pass). The place in `marks.slots`.
+uint32_t mark(GpuMarks& marks, VkCommandBuffer cmd) {
+    const uint32_t slot = g_next.fetch_add(1, std::memory_order_relaxed) % kSlots;
+    vkCmdResetQueryPool(cmd, g_pool, slot, 1);
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_pool, slot);
+    marks.slots.push_back(slot);
+    return static_cast<uint32_t>(marks.slots.size() - 1);
+}
+
+// A command buffer was made and its first barrier recorded.
+void on_new(MlrMTLCommandBuffer* cb) {
+    if (__builtin_expect(g_pool == VK_NULL_HANDLE, 1)) return;
+    const uint64_t frame = g_present_count.load(std::memory_order_relaxed);
+    if (frame == 0 || frame % g_every != 0) return;
+    cb->gpu_marks = new GpuMarks;
+    cb->gpu_marks->frame = frame;
+    mark(*cb->gpu_marks, cb->cmd.raw);
+}
+// One that dies without being submitted.
+void drop(MlrMTLCommandBuffer* cb) { delete std::exchange(cb->gpu_marks, nullptr); }
+
+// The caller has recorded the barriers the unit needs and holds the target's RecGuard; `cmd.raw`: a barrier still owed stays so.
+perf::GpuUnit* begin(MlrMTLCommandBuffer* cb, perf::UnitKind kind) {
+    GpuMarks& m = *cb->gpu_marks;
+    if (m.open || m.units.size() >= kMaxUnits) return nullptr;
+    GpuMarks::Unit u;
+    u.unit.kind = kind;
+    u.unit.chunk = cb->chunk_n;
+    u.begin = mark(m, cb->cmd.raw);
+    m.units.push_back(u);
+    m.open = true;
+    return &m.units.back().unit;
+}
+void end(MlrMTLCommandBuffer* cb) {
+    GpuMarks& m = *cb->gpu_marks;
+    if (!m.open) return;
+    cb->cmd.end_pass();  // left open for the next encoder (pass_join), which did not go on with it
+    m.open = false;
+    m.units.back().end = mark(m, cb->cmd.raw);
+}
+void end_open(MlrMTLCommandBuffer* cb) {
+    if (__builtin_expect(cb->gpu_marks != nullptr, 0)) end(cb);
+}
+
+uint64_t id_of(const MlrMTLFunction* fn) {
+    uint64_t id = 0;
+    for (size_t i = 0; fn && i < 6; ++i) id = id << 8 | fn->meta.hash[i];
+    return id;
+}
+
+void pass_begin(MlrMTLCommandBuffer* cb, uint32_t colours, bool depth, uint32_t w, uint32_t h) {
+    if (__builtin_expect(cb->gpu_marks == nullptr, 1)) return;
+    static_cast<void>(static_cast<VkCommandBuffer>(cb->cmd));  // the barrier the last compute encoder owes is not the pass's
+    end(cb);
+    if (perf::GpuUnit* const u = begin(cb, perf::UnitKind::kPass)) {
+        u->colours = static_cast<uint8_t>(colours);
+        u->depth = depth;
+        u->w = w;
+        u->h = h;
+    }
+}
+void pass_end(MlrMTLCommandBuffer* cb, uint32_t draws, const MlrMTLFunction* last_fragment) {
+    if (__builtin_expect(cb->gpu_marks == nullptr, 1)) return;
+    if (cb->gpu_marks->open) {
+        perf::GpuUnit& u = cb->gpu_marks->units.back().unit;
+        u.draws += draws;
+        u.id = u.draws <= 4 ? id_of(last_fragment) : 0;
+    }
+    if (!cb->cmd.left_open) end(cb);  // else the encoders that go on with the pass are part of the unit
+}
+
+// Around a dispatch, behind its barrier. The dispatches of a concurrent encoder overlap: they are one unit, up to its end.
+void dispatch_begin(MlrMTLComputeCommandEncoder* enc) {
+    MlrMTLCommandBuffer* const cb = enc->cmd_buf;
+    if (__builtin_expect(cb->gpu_marks == nullptr, 1)) return;
+    GpuMarks& m = *cb->gpu_marks;
+    if (m.open && enc->concurrent && m.units.back().unit.kind == perf::UnitKind::kDispatch) return;
+    end(cb);
+    begin(cb, perf::UnitKind::kDispatch);
+}
+void dispatch_end(MlrMTLComputeCommandEncoder* enc, uint64_t w, uint64_t h) {
+    MlrMTLCommandBuffer* const cb = enc->cmd_buf;
+    if (__builtin_expect(cb->gpu_marks == nullptr, 1) || !cb->gpu_marks->open) return;
+    perf::GpuUnit& u = cb->gpu_marks->units.back().unit;
+    ++u.draws;
+    // Of several the one with the most threads names the unit.
+    if (u.draws == 1 || w * h > uint64_t{u.w} * u.h) {
+        u.w = static_cast<uint32_t>(std::min<uint64_t>(w, UINT32_MAX));
+        u.h = static_cast<uint32_t>(std::min<uint64_t>(h, UINT32_MAX));
+        u.id = id_of(enc->active_pso ? enc->active_pso->fn : nullptr);
+    }
+    if (!enc->concurrent) end(cb);
+}
+
+void copies_begin(MlrMTLCommandBuffer* cb) {
+    if (__builtin_expect(cb->gpu_marks == nullptr, 1)) return;
+    end(cb);
+    begin(cb, perf::UnitKind::kCopy);
+}
+
+// What was recorded since the last unit was one of this kind (the engines of MetalFX, the present).
+void since_last(MlrMTLCommandBuffer* cb, perf::UnitKind kind, uint32_t w, uint32_t h) {
+    if (__builtin_expect(cb->gpu_marks == nullptr, 1)) return;
+    end(cb);
+    GpuMarks& m = *cb->gpu_marks;
+    if (m.units.size() >= kMaxUnits) return;
+    GpuMarks::Unit u;
+    u.unit.kind = kind;
+    u.unit.chunk = cb->chunk_n;
+    u.unit.w = w;
+    u.unit.h = h;
+    u.begin = static_cast<uint32_t>(m.slots.size() - 1);  // the end of the last one, or the buffer's start
+    u.end = mark(m, cb->cmd);
+    m.units.push_back(u);
+}
+
+// Before the vkEndCommandBuffer of the last part.
+void on_end(MlrMTLCommandBuffer* cb) {
+    if (__builtin_expect(cb->gpu_marks == nullptr, 1)) return;
+    end(cb);
+    mark(*cb->gpu_marks, cb->cmd);
+}
+
+// The buffer got its number and is about to be submitted.
+void on_submit(MlrMTLCommandBuffer* cb) {
+    if (__builtin_expect(cb->gpu_marks == nullptr, 1)) return;
+    std::lock_guard lock(g_mtx);
+    if (g_submitted.size() >= 1024) g_submitted.clear();  // their completions never came
+    g_submitted[cb->submit_seq].reset(std::exchange(cb->gpu_marks, nullptr));
+}
+
+void close_frame_locked() MLR_REQUIRES(g_mtx) {
+    const uint64_t size = g_drawable_size.load(std::memory_order_relaxed);
+    g_sum.add(g_frame, static_cast<uint32_t>(size >> 32), static_cast<uint32_t>(size));
+    g_frame.clear();
+}
+
+// Completion thread, after the command buffer's fence signalled.
+void on_done(uint64_t submit_seq) {
+    if (__builtin_expect(g_pool == VK_NULL_HANDLE, 1)) return;
+    std::lock_guard lock(g_mtx);
+    const auto it = g_submitted.find(submit_seq);
+    if (it == g_submitted.end()) return;
+    const std::unique_ptr<GpuMarks> m = std::move(it->second);
+    g_submitted.erase(it);
+    std::vector<uint64_t> at(m->slots.size());
+    for (size_t i = 0; i < at.size(); ++i) {
+        uint64_t got[2] = {};
+        if (vkGetQueryPoolResults(g_vk->device(), g_pool, m->slots[i], 1, sizeof(got), got, sizeof(got),
+                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != VK_SUCCESS || got[1] == 0) {
+            return;  // the slot went to a later buffer: left out
+        }
+        at[i] = got[0] & g_mask;
+    }
+    if (at.size() < 2) return;
+    if (!g_frame.empty() && m->frame != g_frame_no) close_frame_locked();
+    if (g_frame.empty()) {
+        g_frame_no = m->frame;
+        g_frame_t0 = at.front();
+    }
+    const auto ns = [&at, t0 = g_frame_t0](uint32_t i) { return static_cast<double>((at[i] - t0) & g_mask) * g_period_ns; };
+    perf::GpuBuffer b;
+    b.begin_ns = ns(0);
+    b.end_ns = ns(static_cast<uint32_t>(at.size() - 1));
+    b.units.reserve(m->units.size());
+    for (GpuMarks::Unit& u : m->units) {
+        if (u.end == 0) continue;  // never ended
+        u.unit.begin_ns = ns(u.begin);
+        u.unit.end_ns = ns(u.end);
+        b.units.push_back(u.unit);
+    }
+    g_frame.push_back(std::move(b));
+}
+
+perf::GpuReport take() {
+    perf::GpuReport out;
+    if (g_every == 0) return out;
+    if (g_pool != VK_NULL_HANDLE) {
+        std::lock_guard lock(g_mtx);
+        // Nothing more comes for a frame this old.
+        if (!g_frame.empty() && g_present_count.load(std::memory_order_relaxed) > g_frame_no + 8) close_frame_locked();
+        out = g_sum.take();
+    }
+    out.state = g_pool != VK_NULL_HANDLE ? perf::GpuReport::State::kOn : perf::GpuReport::State::kUnsupported;
+    out.every = g_every;
+    return out;
+}
+}  // namespace gpu_pass
+
+// Bytes of the attachments the render passes load, clear, keep and drop: area x texel, uncompressed, each once. What the GPU
+// really moves (compression, overdraw, textures it samples) no counter here says.
+namespace pass_bytes {
+std::atomic<uint64_t> g_load{0}, g_clear{0}, g_store{0}, g_drop{0}, g_late{0}, g_copied{0};
+
+uint64_t texel(VkFormat f) {
+    uint32_t bytes = 0;
+    TextureBlock dim;
+    vk_format_block_info(f, bytes, dim);
+    return bytes;
+}
+void copied(uint64_t bytes) { g_copied.fetch_add(bytes, std::memory_order_relaxed); }
+void copied(VkFormat f, const VkExtent3D& e, uint32_t layers = 1) {
+    uint32_t bytes = 0;
+    TextureBlock dim;
+    vk_format_block_info(f, bytes, dim);
+    copied(uint64_t{(e.width + dim.width - 1) / dim.width} * ((e.height + dim.height - 1) / dim.height) * e.depth * layers * bytes);
+}
+// Stored because the game names the store action only when the pass ends (MTLStoreActionUnknown).
+void late(VkFormat f, const VkExtent2D& area, uint32_t layers) {
+    g_late.fetch_add(uint64_t{area.width} * area.height * std::max(1u, layers) * texel(f), std::memory_order_relaxed);
+}
+template <class Attachments>
+void pass(const Attachments& ads, const VkExtent2D& area, uint32_t layers) {
+    constexpr auto r = std::memory_order_relaxed;
+    uint64_t load = 0, clear = 0, store = 0, drop = 0;
+    for (const VkAttachmentDescription& ad : ads) {
+        const bool depth = vk_format_has_depth(ad.format);
+        const bool ds = depth || ad.format == VK_FORMAT_S8_UINT;
+        const uint64_t bytes = uint64_t{area.width} * area.height * std::max(1u, layers) * texel(ad.format);
+        const VkAttachmentLoadOp in = ds && !depth ? ad.stencilLoadOp : ad.loadOp;
+        const VkAttachmentStoreOp out = ds && !depth ? ad.stencilStoreOp : ad.storeOp;
+        if (in == VK_ATTACHMENT_LOAD_OP_LOAD) load += bytes;
+        if (in == VK_ATTACHMENT_LOAD_OP_CLEAR) clear += bytes;
+        (out == VK_ATTACHMENT_STORE_OP_STORE ? store : drop) += bytes;
+    }
+    g_load.fetch_add(load, r);
+    g_clear.fetch_add(clear, r);
+    g_store.fetch_add(store, r);
+    g_drop.fetch_add(drop, r);
+}
+}  // namespace pass_bytes
