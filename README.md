@@ -1,9 +1,41 @@
 # FieldKit H3
 
-An unofficial Android launcher for the macOS Steam edition of **HITMAN World of Assassination**. Sign in with Steam, install the game, and play with touch controls or a gamepad.
+FieldKit H3 is an unofficial Android launcher for **HITMAN World of Assassination**. It runs the ARM64 macOS Steam edition locally on your phone. A modified [Machlator](https://github.com/K1rAQu/Machlator) runtime translates Metal graphics calls to Vulkan, so you can play without streaming from a PC.
 
-[Download the latest APK](https://github.com/Aftty/FieldKit-H3-Android/releases/latest) for a compatible ARM64 device running Android 12 or later with Vulkan. You need a Steam account that owns the game. Game files and GPU drivers are not included.
+[**Download the latest APK**](https://github.com/Aftty/FieldKit-H3-Android/releases/latest) · [Build from source](BUILD.md) · [Licenses](THIRD_PARTY_NOTICES.md)
 
-Choose a preset in **Graphics** before launching. **Balanced** targets 720p at 30 FPS. Actual frame rates vary by device and scene. Switch between English and Korean in **Settings**. Korean game text requires a separate compatible patch.
+## Getting started
 
-[Build from source](BUILD.md) · [Licenses](THIRD_PARTY_NOTICES.md)
+You need a compatible ARM64 device running Android 12 or later with Vulkan and a Steam account that owns the game. The game files take about **75.5 GiB**. Game files and GPU drivers are separate downloads.
+
+1. Install the APK. If you already use FieldKit H3, install the update over your existing app.
+2. Open **Steam**, sign in and download the Steam client when prompted.
+3. Select **Check download size → Install over Wi-Fi**. If you already have the macOS game on your device, go to **Play → Choose game folder** and select `Hitman WOA.app`. Grant file access when prompted.
+4. Open **Graphics**, choose a preset, then return to **Play** to start the game.
+
+## Graphics
+
+Start with **Balanced**. You can change the resolution and frame limit independently. FieldKit saves your choices automatically and applies them the next time you launch the game.
+
+| Preset | Starting resolution | FPS limit |
+| --- | --- | --- |
+| Battery saver | 960 × 540 | 30 |
+| Balanced | 1280 × 720 | 30 |
+| Performance | 1280 × 720 | 60 |
+| Quality | 1920 × 1080 | 30 |
+
+Actual frame rates vary by device, scene and temperature. **Status** shows rendered and displayed FPS separately and lets you copy up to 90 seconds of GPU measurements.
+
+## Controls and language
+
+- **Camera** — Swipe on the right to aim. Drag farther to keep turning and lift your finger to stop.
+- **Touch controls** — Hold **B** for 0.55 seconds to keep it pressed, then tap again to release. Customize the layout in **Controls → Edit buttons** or use a gamepad.
+- **Language** — Choose English, Korean or Automatic in **Settings**. For Korean game text, import your own compatible pack under **Settings → Korean game patch**, then set the in-game language to English.
+
+## Contributors
+
+- [**Aftty**](https://github.com/Aftty) — Project lead, Android device testing and releases.
+- **ChatGPT (OpenAI Codex)** — AI assistance with the Android launcher, touch controls, graphics settings, frame pacing, memory management and automated tests.
+- **Claude (Anthropic)** — AI assistance with the Metal-to-Vulkan runtime, GPU timing, synchronization and render pass analysis.
+
+Thanks to **K1rAQu and the Machlator contributors** for the original runtime.
