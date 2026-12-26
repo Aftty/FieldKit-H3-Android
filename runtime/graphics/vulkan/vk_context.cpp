@@ -854,6 +854,29 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         }
         const bool all64 = native64 || (wave64_pinned_stages_ & kNeed) == kNeed;
         translated_subgroup_size_ = all64 ? kTranslatorWave : sgp.subgroupSize;
+        // MACHLATOR_FREE_WAVES: of the pinned stages, those whose shaders may run in waves of the driver's choice when they
+        // cannot tell the difference (free_wave_stages(), metal_runtime_lanes.hpp).
+        if (const char* e = std::getenv("MACHLATOR_FREE_WAVES")) {
+            const std::string w(e);
+            const bool always = w == "always";  // for the tests: a driver with one size takes the flag as well
+            VkShaderStageFlags wanted = 0;
+            if (w == "1" || always) wanted = kNeed;
+            if (w == "fragment") wanted = VK_SHADER_STAGE_FRAGMENT_BIT;
+            if (w == "compute") wanted = VK_SHADER_STAGE_COMPUTE_BIT;
+            if (wanted) {
+                free_waves_ = min_sg == max_sg && !always ? FreeWaves::kOneSize
+                              : !can_pin && !always       ? FreeWaves::kUnsupported
+                                                          : FreeWaves::kOn;
+                if (always && !(has13 && vk13.subgroupSizeControl)) free_waves_ = FreeWaves::kUnsupported;
+                if (free_waves_ == FreeWaves::kOn) free_wave_stages_ = always ? wanted : wanted & wave64_pinned_stages_;
+                if (free_waves_ == FreeWaves::kOn && !free_wave_stages_) free_waves_ = FreeWaves::kOneSize;
+                MLR_LOGI(kTag, "Wave size: MACHLATOR_FREE_WAVES=%s: %s (stages 0x%x)", w.c_str(),
+                         free_waves_ == FreeWaves::kOn        ? "shaders without SIMD-group operations run in waves of the driver's choice"
+                         : free_waves_ == FreeWaves::kOneSize ? "nothing to choose here, waves have one size"
+                                                              : "this driver cannot be asked",
+                         free_wave_stages_);
+            }
+        }
         MLR_LOGI(kTag, "Wave size: subgroupSize %u (min %u, max %u, required-size stages 0x%x, %u subgroups per "
                  "workgroup) -> translated shaders %s", sgp.subgroupSize, min_sg, max_sg,
                  has13 ? p13.requiredSubgroupSizeStages : 0u, has13 ? p13.maxComputeWorkgroupSubgroups : 0u,
@@ -1070,7 +1093,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
              texel_buffer_align_single_ ? " or of their element" : "");
     en13.dynamicRendering = vk13.dynamicRendering;
     en13.synchronization2 = vk13.synchronization2;
-    en13.subgroupSizeControl = wave64_pinned_stages_ ? VK_TRUE : VK_FALSE;  // wave size pin (see above)
+    en13.subgroupSizeControl = (wave64_pinned_stages_ | free_wave_stages_) ? VK_TRUE : VK_FALSE;  // wave size pin (see above)
     // Out-of-bounds image reads/writes (e.g. a shader writing a full-size grid into a 1x1 fallback
     // descriptor) become well defined instead of faulting the GPU.
     en13.robustImageAccess = robust_image_off_ ? VK_FALSE : vk13.robustImageAccess;
@@ -3258,6 +3281,21 @@ std::vector<VkFormat> reinterpret_view_formats(VkFormat f) {
     return {};
 }
 
+VkContext::MipStorage VkContext::mip_storage() {
+    static const MipStorage s_mode = [] {
+        const char* e = std::getenv("MACHLATOR_COMPRESS_MIP_STORAGE");
+        const MipStorage m = e && std::strcmp(e, "1") == 0     ? MipStorage::kOther
+                             : e && std::strcmp(e, "all") == 0 ? MipStorage::kAll
+                                                               : MipStorage::kPlain;
+        if (m != MipStorage::kPlain) {
+            MLR_LOGI(kTag, "Storage images with mip levels: compression left to the driver%s (MACHLATOR_COMPRESS_MIP_STORAGE)",
+                     m == MipStorage::kAll ? "" : ", but for one 32-bit channel");
+        }
+        return m;
+    }();
+    return s_mode;
+}
+
 bool VkContext::create_image(
     uint32_t width,
     uint32_t height,
@@ -3316,12 +3354,18 @@ bool VkContext::create_image(
     // while every level built from it by sampling level 0 and writing the next through a storage view stayed zero
     // (0.4.35 log 232155). The driver compresses R32Float storage images (UBWC); this takes that out for such chains.
     VkImageCompressionControlEXT icc{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT};
+    const bool mip_storage_image = has_img_compression_query_ && (usage & VK_IMAGE_USAGE_STORAGE_BIT) && ici.mipLevels > 1;
+    const bool one_channel32 = format == VK_FORMAT_R32_SFLOAT || format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT;
+    const bool mip_storage_kept = !t_image_uncompressed && (mip_storage() == MipStorage::kAll ||
+                                                            (mip_storage() == MipStorage::kOther && !one_channel32));
     // t_image_uncompressed: see vk_context.hpp (a placement heap's texture at the game's offset).
     if (has_img_compression_query_ && t_image_uncompressed) {
         icc.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
         icc.pNext = ici.pNext;
         ici.pNext = &icc;
-    } else if (has_img_compression_query_ && (usage & VK_IMAGE_USAGE_STORAGE_BIT) && ici.mipLevels > 1) {
+    } else if (mip_storage_image && mip_storage_kept) {
+        // MACHLATOR_COMPRESS_MIP_STORAGE: as the driver likes.
+    } else if (mip_storage_image) {
         icc.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
         icc.pNext = ici.pNext;
         ici.pNext = &icc;
@@ -3392,6 +3436,10 @@ bool VkContext::create_image(
             mem_type = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             if (mem_type == UINT32_MAX) mem_type = find_memory_type(req.memoryTypeBits, 0);
         }
+    }
+    if (mip_storage_image) {
+        mip_storage_stats_.images[mip_storage_kept].fetch_add(1, std::memory_order_relaxed);
+        mip_storage_stats_.bytes[mip_storage_kept].fetch_add(req.size, std::memory_order_relaxed);
     }
     bool prefers_dedicated = false, requires_dedicated = false;
     if (!placed && ((placer && placer->place) || allocator_) && mem_type != UINT32_MAX && vkGetImageMemoryRequirements2) {

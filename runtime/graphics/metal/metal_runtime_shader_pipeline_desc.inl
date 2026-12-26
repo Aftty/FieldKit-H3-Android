@@ -382,7 +382,9 @@ void open_function_index() {
         return (std::filesystem::path(g_debug_opts.pipeline_cache_path).parent_path() /
                 (std::string("functions.") + algorithm + shader_variant_suffix() +
                  (narrow_lanes() ? ".sg" + std::to_string(narrow_lanes()) : std::string()) +  // names of other modules
-                 ".k" + std::to_string(kinds) + ".idx")).string();
+                 ".k" + std::to_string(kinds) +
+                 (g_vk->free_wave_stages() ? ".w1" : "") +  // its kinds say something about the lanes as well
+                 ".idx")).string();
     };
     for (int kinds = 1; kinds < kKernelKindVersion; ++kinds) ::unlink(index_path(kinds).c_str());  // of earlier versions
     const std::string path = index_path(kKernelKindVersion);
@@ -425,7 +427,8 @@ MlrMTLFunction* known_function(const MetallibFunction& f, uint64_t key) {
     fn->spv_hash = r.spirv_hash;
     fn->spirv_words = r.spirv_words;
     fn->air_bytes = r.air_bytes;
-    fn->kind = static_cast<KernelKind>(r.kind);
+    fn->kind = static_cast<KernelKind>(lanes::kind_of(r.kind));
+    fn->lanes.store(lanes::lanes_of(r.kind), std::memory_order_relaxed);
     fn->pack_key = r.pack_key;
     set_fn_trace_tag(fn);
     realize_constexpr_samplers();  // those of the shaders of earlier runs, once
@@ -451,7 +454,7 @@ void remember_function(const MlrMTLFunction* fn, const ShaderTranslateInfo& info
     r.pack_key = fn->pack_key;
     r.facts = *fn;
     r.stage = static_cast<uint8_t>(fn->meta.stage);
-    r.kind = static_cast<uint8_t>(fn->kind);
+    r.kind = lanes::packed(static_cast<uint8_t>(fn->kind), fn->lanes.load(std::memory_order_relaxed));
     r.id_size = fn->module_id_size;
     std::memcpy(r.id, fn->module_id, fn->module_id_size);
     if (!g_fn_index.add(r)) {
@@ -519,6 +522,9 @@ MlrMTLFunction* make_function_object(const MetallibFunction& f) {
     static_cast<ShaderFacts&>(*fn_obj) =
         read_shader_facts(fn_obj->spirv, f.stage, /*of_the_game=*/!fn_obj->is_fallback && !fn_obj->is_passthrough);
     particles::recognise(fn_obj, f);
+    if (g_vk && g_vk->free_wave_stages() && f.stage != ShaderStage::Vertex) {
+        fn_obj->lanes.store(lanes::lanes_of(fn_obj->spirv), std::memory_order_relaxed);
+    }
     if (g_vk && g_vk->device() != VK_NULL_HANDLE) {
         if (make_translated_module(fn_obj->spirv, &fn_obj->module) != VK_SUCCESS) {
             MLR_LOGE(kTag, "vkCreateShaderModule failed for '%s'", f.name.c_str());

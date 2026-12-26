@@ -10,6 +10,25 @@
 //
 // A timestamp behind the bottom of the pipe makes Turnip wait until the GPU is idle (tu_CmdWriteTimestamp2 emits a WFI), so the
 // units of a measured frame do not overlap: its span can be longer than that of the frames between. Nothing waits on the CPU.
+namespace gpu_detail {  // MACHLATOR_GPU_DETAIL: 1 = what the measured dispatches and draws are made of, split = and each timed alone
+enum class Mode : uint8_t { kOff, kOn, kSplit };
+Mode mode() {
+    static const Mode s_mode = [] {
+        const char* e = std::getenv("MACHLATOR_GPU_DETAIL");
+        return e && std::strcmp(e, "1") == 0 ? Mode::kOn : e && std::strcmp(e, "split") == 0 ? Mode::kSplit : Mode::kOff;
+    }();
+    return s_mode;
+}
+bool on() { return mode() != Mode::kOff; }
+bool split() { return mode() == Mode::kSplit; }
+// metal_runtime_diag_gpu_detail.inl; in measured command buffers only.
+void note_dispatch(MlrMTLComputeCommandEncoder* enc, const MTLSize& groups, const MTLSize& tg);
+void note_pass(MlrMTLCommandBuffer* cb, MlrMTLTexture* const* targets, size_t n);
+void add_draws(MlrMTLRenderCommandEncoder* enc);
+void look_up(GpuMarks& marks);  // the game's tables, as the GPU will find them
+perf::GpuOptions options();
+}  // namespace gpu_detail
+
 namespace gpu_pass {
 constexpr uint32_t kSlots = 16384;    // a frame of 300 units takes 600
 constexpr size_t kMaxUnits = 2048;    // of one command buffer
@@ -27,6 +46,8 @@ uint64_t g_frame_no MLR_GUARDED_BY(g_mtx) = 0;
 uint64_t g_closed_no MLR_GUARDED_BY(g_mtx) = 0;  // the last one summed up
 uint64_t g_frame_t0 MLR_GUARDED_BY(g_mtx) = 0;
 perf::GpuFrames g_sum MLR_GUARDED_BY(g_mtx);
+std::vector<perf::DetailBuffer> g_detail_frame MLR_GUARDED_BY(g_mtx);  // of g_frame's buffers, one each (MACHLATOR_GPU_DETAIL)
+perf::GpuDetails g_detail_sum MLR_GUARDED_BY(g_mtx);
 
 bool timestamps(double& period_ns, uint64_t& mask) {
     VkPhysicalDeviceProperties props{};
@@ -46,7 +67,8 @@ bool timestamps(double& period_ns, uint64_t& mask) {
 // Once, with the device.
 void init(VkDevice dev) {
     const char* v = std::getenv("MACHLATOR_GPU_PASS_CHECK");
-    const long n = v ? std::strtol(v, nullptr, 10) : 0;
+    long n = v ? std::strtol(v, nullptr, 10) : 0;
+    if (n <= 0 && gpu_detail::on()) n = 1;  // which looks at measured frames
     if (n <= 0) return;
     g_every = n == 1 ? 16 : static_cast<uint32_t>(std::min(n, 100000L));
     VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -139,7 +161,7 @@ void dispatch_begin(MlrMTLComputeCommandEncoder* enc) {
     MlrMTLCommandBuffer* const cb = enc->cmd_buf;
     if (__builtin_expect(cb->gpu_marks == nullptr, 1)) return;
     GpuMarks& m = *cb->gpu_marks;
-    if (m.open && enc->concurrent && m.units.back().unit.kind == perf::UnitKind::kDispatch) return;
+    if (m.open && enc->concurrent && !gpu_detail::split() && m.units.back().unit.kind == perf::UnitKind::kDispatch) return;
     end(cb);
     const bool went_on = std::exchange(m.went_on, false);
     if (perf::GpuUnit* const u = begin(cb, perf::UnitKind::kDispatch)) {
@@ -148,9 +170,12 @@ void dispatch_begin(MlrMTLComputeCommandEncoder* enc) {
         u->concurrent = enc->concurrent;
     }
 }
-void dispatch_end(MlrMTLComputeCommandEncoder* enc, uint64_t w, uint64_t h) {
+void dispatch_end(MlrMTLComputeCommandEncoder* enc, const MTLSize& groups, const MTLSize& tg) {  // groups 0: they are in a buffer
     MlrMTLCommandBuffer* const cb = enc->cmd_buf;
-    if (__builtin_expect(cb->gpu_marks == nullptr, 1) || !cb->gpu_marks->open) return;
+    if (__builtin_expect(cb->gpu_marks == nullptr, 1)) return;
+    if (gpu_detail::on()) gpu_detail::note_dispatch(enc, groups, tg);
+    if (!cb->gpu_marks->open) return;
+    const uint64_t w = groups.width * tg.width, h = groups.height * tg.height * groups.depth * tg.depth;
     perf::GpuUnit& u = cb->gpu_marks->units.back().unit;
     ++u.draws;
     // Of several the one with the most threads names the unit.
@@ -159,7 +184,7 @@ void dispatch_end(MlrMTLComputeCommandEncoder* enc, uint64_t w, uint64_t h) {
         u.h = static_cast<uint32_t>(std::min<uint64_t>(h, UINT32_MAX));
         u.id = id_of(enc->active_pso ? enc->active_pso->fn : nullptr);
     }
-    if (!enc->concurrent) end(cb);
+    if (!enc->concurrent || gpu_detail::split()) end(cb);
 }
 
 void copies_begin(MlrMTLCommandBuffer* cb) {
@@ -192,6 +217,7 @@ void on_end(MlrMTLCommandBuffer* cb) {
     if (__builtin_expect(cb->gpu_marks == nullptr, 1)) return;
     end(cb);
     mark(*cb->gpu_marks, cb->cmd);
+    if (gpu_detail::on()) gpu_detail::look_up(*cb->gpu_marks);
 }
 
 // The buffer got its number and is about to be submitted.
@@ -208,7 +234,9 @@ void on_submit(MlrMTLCommandBuffer* cb) {
 
 void close_frame_locked() MLR_REQUIRES(g_mtx) {
     const uint64_t size = g_drawable_size.load(std::memory_order_relaxed);
-    g_sum.add(g_frame, static_cast<uint32_t>(size >> 32), static_cast<uint32_t>(size), g_frame_whole);
+    const bool counted = g_sum.add(g_frame, static_cast<uint32_t>(size >> 32), static_cast<uint32_t>(size), g_frame_whole);
+    if (counted && gpu_detail::on()) g_detail_sum.add(g_detail_frame, g_frame);  // the same frames as the times
+    g_detail_frame.clear();
     g_frame.clear();
     g_frame_whole = true;
     g_closed_no = g_frame_no;
@@ -245,6 +273,7 @@ void on_done(uint64_t submit_seq) {
         g_sum.lost(loss);
         g_frame_whole = false;
         g_frame.emplace_back();
+        g_detail_frame.emplace_back();
         return;
     }
     const auto ns = [&at, t0 = g_frame_t0](uint32_t i) { return static_cast<double>((at[i] - t0) & g_mask) * g_period_ns; };
@@ -253,24 +282,36 @@ void on_done(uint64_t submit_seq) {
     b.end_ns = ns(static_cast<uint32_t>(at.size() - 1));
     b.repeats = m->repeats;
     b.units.reserve(m->units.size());
-    for (GpuMarks::Unit& u : m->units) {
+    std::vector<uint32_t> place(m->units.size(), perf::DetailDispatch::kNoUnit);  // in b.units
+    for (size_t i = 0; i < m->units.size(); ++i) {
+        GpuMarks::Unit& u = m->units[i];
         if (u.end == 0) continue;  // never ended
         u.unit.begin_ns = ns(u.begin);
         u.unit.end_ns = ns(u.end);
+        place[i] = static_cast<uint32_t>(b.units.size());
         b.units.push_back(u.unit);
     }
+    const auto placed = [&place](uint32_t& unit) { unit = unit < place.size() ? place[unit] : perf::DetailDispatch::kNoUnit; };
+    for (perf::DetailDispatch& d : m->detail.dispatches) placed(d.unit);
+    for (perf::DetailPass& p : m->detail.passes) placed(p.unit);
     g_frame.push_back(std::move(b));
+    g_detail_frame.push_back(std::move(m->detail));
 }
 
-perf::GpuReport take() {
+// `detail`: of the very same frames.
+perf::GpuReport take(perf::GpuDetail* detail) {
     perf::GpuReport out;
+    if (detail) *detail = {};
     if (g_every == 0) return out;
     if (g_pool != VK_NULL_HANDLE) {
         std::lock_guard lock(g_mtx);
         // Nothing more comes for a frame this old.
         if (!g_frame.empty() && g_present_count.load(std::memory_order_relaxed) > g_frame_no + 8) close_frame_locked();
         out = g_sum.take();
+        perf::GpuDetail d = g_detail_sum.take();
+        if (detail) *detail = std::move(d);
     }
+    if (detail) detail->on = gpu_detail::on(), detail->split = gpu_detail::split();
     out.state = g_pool != VK_NULL_HANDLE ? perf::GpuReport::State::kOn : perf::GpuReport::State::kUnsupported;
     out.every = g_every;
     return out;

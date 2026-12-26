@@ -434,6 +434,41 @@ private fun testGesture() {
     eq(OverlayGesture.sheetWidthDp(280), 280, "a tiny screen: no wider than the screen")
 }
 
+private fun testHudUpdates() {
+    val frames = HudFrameText()
+    val cached = frames.fps(599, "")
+    eq(cached, "Render 59.9 fps", "real FPS")
+    check(cached === frames.fps(599, ""), "unchanged FPS reuses text")
+    eq(frames.fps(599, " · 720p"), "Render 59.9 fps · 720p", "new drawable at same rate")
+    eq(frames.fps(599, null), "59.9 fps", "non-FieldKit HUD")
+    eq(frames.fps(600, null), "60.0 fps", "new FPS")
+    val fmt = "%.1f ms"
+    for (rate in 1L..4800L) {
+        val old = String.format(java.util.Locale.US, fmt, 10_000.0 / rate)
+        eq(frames.frameTime(rate, fmt, "— ms"), old, "frame time at $rate tenths")
+    }
+    eq(frames.frameTime(0, fmt, "— ms"), "— ms", "missing rate")
+    eq(frames.frameTime(600, "%.2f ms", ""), "16.67 ms", "localized format")
+    check(frames.frameTime(600, fmt, "") === frames.frameTime(599, fmt, ""), "same rounded frame time")
+
+    val modes = PanelModes()
+    var reads = 0
+    val choices = listOf(PanelModes.Mode(2, 60f), PanelModes.Mode(3, 119.88f), PanelModes.Mode(4, 90f))
+    repeat(120) {
+        val current = modes.get(0) { reads++; choices }
+        eq(current?.fastest, choices[1], "fastest physical mode retained")
+    }
+    eq(reads, 1, "one discovery over 30 seconds of stable display")
+    modes.invalidate(8)
+    eq(modes.get(0) { error("unrelated display") }?.available, choices, "same screen")
+    modes.invalidate(0)
+    eq(modes.get(0) { choices.take(1) }?.fastest, choices[0], "resolution change")
+    eq(modes.get(3) { listOf(choices[2]) }?.fastest, choices[2], "window moved")
+    modes.invalidate()
+    eq(modes.get(3) { emptyList() }, null, "surface recreation")
+    eq(modes.get(3) { choices }?.fastest, choices[1], "retry after missing list")
+}
+
 private fun testHudRows() {
     val visible = mutableSetOf(HudItem.FPS, HudItem.FRAME_TIME)
     val cache = HudRows { it in visible }
@@ -502,7 +537,7 @@ private fun testGraphicsAutosave() {
 
 private fun testFieldGraphics() {
     eq(FieldPreset.entries.map { it.height to it.fps },
-        listOf(540 to 30, 720 to 30, 720 to 60, 1080 to 30), "graphics profiles")
+        listOf(540 to 30, 720 to 30, 720 to 60, 1080 to 30, 720 to 45), "graphics profiles")
     for(p in FieldPreset.entries) eq(FieldPreset.match(p.height,p.fps),p,"preset selection")
     eq(FieldPreset.match(900,60),null,"manual choice")
     eq(GpuTrial.read(null,true),GpuTrial.TIMING,"migrate timing preference")
@@ -512,7 +547,10 @@ private fun testFieldGraphics() {
     check(FieldRun.scriptEnvironment(debug.lines()+listOf("MACHLATOR_SPARE_BARRIERS=1","TU_AUTOTUNE_ALGO=profiled","KEEP=1")) == listOf("KEEP=1"),"clear script conflicts")
     val base = FieldRun.environment(512,11084,GpuTrial.BASE).toList()
     val overrides = GpuTrial.entries.mapNotNull { it.env?.substringBefore('=') }
-    eq(overrides.distinct().size,GpuTrial.entries.size-1,"one unique override per non-baseline choice")
+    val assignments = GpuTrial.entries.mapNotNull { it.env }
+    eq(assignments.distinct().size,GpuTrial.entries.size-1,"one unique assignment per non-baseline choice")
+    eq(overrides.groupingBy { it }.eachCount().filterValues { it > 1 }, mapOf("MACHLATOR_GPU_DETAIL" to 2),
+        "only the two compute detail modes share a key")
     check(base.none { it.substringBefore('=') in overrides },"no comparison override in A")
     for (t in GpuTrial.entries) {
         eq(FieldRun.environment(512,11084,t).toList(),base+listOfNotNull(t.env),"isolated trial $t")
@@ -558,6 +596,16 @@ private fun testFieldGraphics() {
             else -> emptyList()
         },"adaptive guard $case")
     }
+    val light=FieldAdaptive.create(720,540)!!
+    fun live(t:Int, fps:Long) = light.sample(1000L*t,true,30L*t+1,fps,45000,60,98,2800,false,1,1280,720)
+    for(t in 0..15) eq(live(t,300),null,"do not chase the possible 30 FPS thermal hold")
+    for(t in 16..20) eq(live(t,250),null,"wait for actual pressure")
+    eq(live(21,250)?.cause,FieldAdaptive.Cause.GPU,"below cap and GPU-bound")
+    val rise=FieldAdaptive.create(720,540,540)!!
+    for(t in 0..25) eq(rise.tick(t,540,300,56),null,"next resolution exceeds pixel budget")
+    for(t in 26..50) eq(rise.tick(t,540,300,40,heat=1),null,"only recover after cooling")
+    for(t in 51..70) eq(rise.tick(t,540,300,40),null,"wait for steady headroom")
+    eq(rise.tick(71,540,300,40)?.to,720,"enough room for next resolution")
     eq(FieldAdaptive.parse(down.log()),down,"adaptive log")
     eq(FieldAdaptive.parse(down.copy(to=540).log()),null,"reject skipped step")
     val report=SessionSummary.collect(sequenceOf(
@@ -589,6 +637,55 @@ private fun testSixty() {
     val budget = "${perf}frame_budget span=30s target=60 frames=515 ge25=510 ge50=435 ge100=0 wake1=5 capped=0 changed=0 generated=0"
     val cool = thermal.replace("cap=30","cap=off")
     val lines = listOf(header,cpu,gpu,cool,sync,bandwidth,pacing,budget)
+    fun qualified(log:List<String>, n:Int) {
+        val r=SessionSummary.collect(log.asSequence())
+        check("$n/3 windows pass log checks" in r.text, "comparison filter $n")
+        check("log checks" !in r.gpu, "keep shared records unchanged")
+    }
+    qualified(lines+lines+lines,3)
+    qualified(lines+lines+lines+lines.map { it.replace("capped=0","capped=1") },2)
+    qualified(lines.map { it.replace("cap=off","cap=30") },0)
+    qualified(lines.map { it.replace("changed=0","changed=1") },0)
+    qualified(lines.map { it.replace("generated=0","generated=12") },0)
+    qualified(lines.map { it.replace("gaps=0","gaps=1") },0)
+    qualified(lines-cpu,0)
+    qualified(listOf(GpuTrial.SPLIT.record())+lines,0)
+    qualified(lines+barriers,0)
+    val trial = GpuTrial.TIMERFD
+    val flag = "MACHLATOR_H3_TIMERFD=1"
+    eq(trial.env,flag,"opt-in timer")
+    eq(FieldRun.scriptEnvironment(listOf(flag,"KEEP=1")),listOf("KEEP=1"),"no timer override leaking into A")
+    eq(trial.settings(GpuTrial.Save.CURRENT,30,540,2),GpuTrial.Settings(trial,30,0,0),"timer never raises the cap")
+    val limiter = "${perf}limiter span=30s sleeps=502 timerfd=499 fallback=3 late_ms=0.52"
+    val stall = "${perf}slow_frame span=30s wall_ms=83.20 cpu_ms=unsupported limit_ms=15.50 late_ms=2.03 gpu_wait_ms=4.20 image_wait_ms=0.01"
+    val mem = "${perf}memory_window span=30s samples=30 available_min=928 rss_max=2500 swap_max=unsupported trims=2 unit=MiB"
+    val details = listOf(limiter,stall,mem)
+    val sample = listOf(trial.record())+lines+details
+    val measured = SessionSummary.collect(sample.asSequence())
+    check(flag in measured.applied.orEmpty() && "83.20" in measured.text && "928" in measured.text &&
+        "Fallbacks 3" in measured.text && "unsupported" in measured.text,"English timer report")
+    eq(measured.gpu.substringAfter(budget).trim(), details.joinToString("\n"), "timer and memory counters after budget")
+    eq(SessionSummary.collect(measured.gpu.lineSequence()).gpu,measured.gpu,"new rows round trip")
+    val idle = "${perf}limiter span=30s sleeps=0 timerfd=0 fallback=0 late_ms=unsupported"
+    val idleReport = SessionSummary.collect((lines + idle).asSequence())
+    check("No limiter waits" in idleReport.text && idle in idleReport.gpu, "GPU-limited window has no wake average")
+    val malformed = listOf(limiter.replace("499","500"),limiter.replace("0.52","NaN"),idle.replace("unsupported","0.00"),
+        stall.replace("83.20","49.99"),stall.replace("2.03","-1.00"),stall.replace("unsupported","private"),
+        mem.replace("MiB","private"),mem.replace("samples=30","samples=0"),mem.replace("928","1e7"))
+    for (bad in malformed + details.flatMap { listOf(it.dropLast(1), it.substringBeforeLast(' '), it+" user=private",it+" trims=9") })
+        eq(SessionSummary.collect(sequenceOf(header,budget,bad)).gpu,"$header\n$budget","reject invalid or sensitive timer fields")
+    eq(SessionSummary.collect((listOf(header)+details).asSequence()).gpu, header, "timer data needs a matching 60 FPS budget")
+    val windows = (1..4).map { i -> (lines+details).map { it.replace("928","92$i") } }
+    val kept = SessionSummary.collect(windows.flatten().asSequence()).gpu
+    eq(kept.split("\n\n"),windows.takeLast(3).map { it.joinToString("\n").replace(" top=private","") },"three distinct timer windows")
+    val nextWindow = SessionSummary.collect((sample+lines).asSequence())
+    check(details.none { it in nextWindow.gpu.substringAfterLast("\n\n") },"no stale slow frame")
+    stringsLanguage = "ko"
+    val localized = SessionSummary.collect(sample.asSequence())
+    eq(localized.gpu, measured.gpu,"locale-independent timing data")
+    check("오류로 기존 방식 사용 3회" in localized.text && "가장 긴 간격" in localized.text && "최소 가용" in localized.text,
+        "Korean timer report")
+    stringsLanguage = "en"
     val report = SessionSummary.collect(lines.asSequence())
     eq(report.gpu,lines.joinToString("\n").replace(" top=private",""),"drop CPU thread name before sharing")
     check("12.12 ms" in report.text && "515 rendered" in report.text && "Incomplete" !in report.text &&
@@ -684,6 +781,223 @@ private fun testGpuCandidates() {
     stringsLanguage = "en"
 }
 
+private fun testDispatchTrials() {
+    val expected = mapOf(
+        GpuTrial.DETAIL to "MACHLATOR_GPU_DETAIL=1",
+        GpuTrial.SPLIT to "MACHLATOR_GPU_DETAIL=split",
+        GpuTrial.SHARED_BUFFERS to "MACHLATOR_SHARED_BUFFERS=uncached_large",
+        GpuTrial.COMPRESS_MIP_STORAGE to "MACHLATOR_COMPRESS_MIP_STORAGE=1",
+        GpuTrial.FREE_WAVES to "MACHLATOR_FREE_WAVES=1"
+    )
+    val baseline = FieldRun.environment(512,11084,GpuTrial.BASE).toList()
+    val inherited = expected.values.toList() + listOf("MACHLATOR_FREE_WAVES=always","MACHLATOR_GPU_PASS_CHECK=1")
+    eq(FieldRun.scriptEnvironment(inherited), emptyList(), "strip all GPU overrides before launch")
+    for ((trial,flag) in expected) {
+        eq(trial.env,flag,"exact opt-in $trial")
+        val env = FieldRun.environment(512,11084,trial)
+        eq(env.toList(),baseline + flag,"only one GPU override including detail modes")
+        eq(FieldRun.applied(env),trial,"distinguish requests by value")
+        val report = SessionSummary.collect(sequenceOf(trial.record(),frame))
+        check(flag in report.applied.orEmpty() && "requested" in report.applied.orEmpty(),"request logged $trial")
+        eq("Exclude FPS" in report.text,trial in listOf(GpuTrial.DETAIL,GpuTrial.SPLIT),"FPS warning $trial")
+        val reset = trial.settings(GpuTrial.Save.BASELINE,60,540,2)
+        eq(FieldRun.scriptEnvironment(inherited + flag) + FieldRun.environment(512,11084,reset.trial),
+            baseline,"A clears all four new variables after $trial")
+    }
+    eq(FieldRun.applied((baseline + expected.values).toTypedArray()),null,"mixed requests rejected")
+}
+
+private fun testComputeRows() {
+    // GPU detail reports, including the split 263-byte example.
+    val sample = """
+        FKH3 stage=performance check=gpu_compute_row span=30s row=1 work=5 id=19467ad528a3 variants=1 group=8x8x1 threads=1280x720x1 times=1.00 timed=1.00 ms=1.31 pct=11.8
+        FKH3 stage=performance check=gpu_compute_binds span=30s row=1 id=19467ad528a3 air=decoded images=3 direct=0 table=3 empty=0 gone=0 unread=0 open=0 listed=1.00 lists=2 writes=0 compared=1.00 repeats=0.00
+        FKH3 stage=performance check=gpu_compute_sources span=30s row=1 id=19467ad528a3 part=1/1 listed=3/3 list=r/1280x720/Depth32Float/gbuffer,r/1280x720/RGBA16Float/cs_2aadd5ffa761,w/1280x720/R16Float/output
+        FKH3 stage=performance check=gpu_compute_row span=30s row=2 work=71 id=c8405d3b0e2c variants=1 group=8x8x1 threads=indirect times=2.00 timed=0.00 ms=unsupported pct=unsupported
+        FKH3 stage=performance check=gpu_compute_binds span=30s row=2 id=c8405d3b0e2c air=decoded images=1 direct=0 table=2 empty=0 gone=0 unread=1 open=1 listed=0.00 lists=1 writes=1 compared=0.00 repeats=unsupported
+        FKH3 stage=performance check=gpu_compute_sources span=30s row=2 id=c8405d3b0e2c part=1/1 listed=1/1 list=r/160x90/R32Float/unseen
+        FKH3 stage=performance check=gpu_memory_large span=30s min_mib=1 large_kverts=3100.0 large_pct=61.2 depth_large_kverts=2500.0 depth_large_pct=64.0 indexed_kverts=5000.0 large_index_kverts=1200.0 large_index_pct=24.0
+        FKH3 stage=performance check=gpu_memory_options span=30s part=1/2 mip_storage=plain mip_plain=12345 mip_plain_mib=12345.0 mip_left=0 mip_left_mib=0.0
+        FKH3 stage=performance check=gpu_memory_options span=30s part=2/2 shared_buffers=uncached_large shared_cached=123456 shared_cached_mib=12345.0 shared_uncached=12345 shared_uncached_mib=123456.0
+    """.trimIndent().lines()
+    val first = sample[7]
+    val second = sample[8]
+    val memory = first.replace("part=1/2 ", "") + " " + second.substringAfter("part=2/2 ")
+    fun parse(lines: List<String>) = SessionSummary.collect(lines.asSequence())
+    fun raw(vararg lines: String) = parse(lines.toList()).gpu
+    eq(raw(first, second), memory, "joined options can start a rotated file")
+    eq(raw(memory), memory, "one-line options remain compatible")
+    eq(raw(first), "", "discard orphan prefix")
+    eq(raw(second), "", "discard orphan suffix")
+    eq(raw(second, first), "", "discard reversed halves")
+    eq(raw(first, frame, second), frame, "parts cannot cross a window")
+    eq(raw(frame, first, gpu, second), listOf(frame,gpu).joinToString("\n"), "non-adjacent parts")
+    eq(raw(first, second.replace("30s", "600s")), "", "wrong span")
+    eq(raw(first, second.dropLast(1)), "", "truncated MiB")
+    eq(raw(first, second.replace("12345.0", "NaN")), "", "bad MiB")
+    eq(raw(first + " private=alice", second), "", "extra private field")
+    eq(raw(first, "${perf}gpu_memory_options span=30s part=", second), "", "malformed interrupt")
+    val example = parse(sample)
+    eq(example.gpu, (sample.take(7) + memory).joinToString("\n"), "all new records in native order")
+    check("uncached_large" in example.text && "123456.0" in example.text, "joined settings in UI")
+    check("1 of 2" in example.text && "Partially verified" in example.text, "incomplete bindings called out")
+    check("indirect" in example.text && "Repeats/frame Unknown" in example.text && "61.2%" in example.text,
+        "unknown repeats and large vertices")
+    val (row, bind, images) = sample
+    val large = sample[6]
+    val alias = sample.take(7).map { it.replace("c8405d3b0e2c", "19467ad528a3") }
+    eq(parse(alias).gpu, alias.joinToString("\n"), "same ID, different rows")
+    val maxRow = row.replace("row=1 ", "row=16 ").replace("work=5 ", "work=128 ").replace("variants=1 ", "variants=128 ")
+    eq(raw(maxRow), maxRow, "highest row and work")
+    for (bad in listOf("row=0","row=17","row=01","work=0","work=129","variants=0","variants=129",
+        "id=secret","threads=not_indirect","group=indirect","times=1.0","timed=2e1","ms=NaN","pct=100.1","pct=-1.0")) {
+        val key = bad.substringBefore('=')
+        eq(raw(row.replace(Regex("$key=[^ ]+"), bad), bind, images), "", "invalid row $bad and orphan binds")
+    }
+    eq(raw(row.replace("row=1 work=5", "work=5 row=1")), "", "row order")
+    eq(raw(row, bind, images, row, bind, images), sample.take(3).joinToString("\n"), "no duplicate rows or parts")
+    val many = bind.replace("lists=2", "lists=64+").replace("writes=0","writes=unsupported").replace("repeats=0.00","repeats=1.50")
+    eq(raw(row, many, images), listOf(row, many, images).joinToString("\n"), "overflow lists and unknown writes")
+    check("Repeats/frame 1.50" in parse(listOf(row,many,images)).text, "show repeats")
+    for (value in listOf("air=missing","gone=1","unread=1","open=1")) {
+        val changed = bind.replace(Regex("${value.substringBefore('=')}=[^ ]+"), value)
+        check("Partially verified" in parse(listOf(row,changed,images)).text, "incomplete $value")
+    }
+    check("Partially verified" in parse(listOf(row,bind)).text, "missing images stay incomplete")
+    for (bad in listOf("air=unknown","writes=2","lists=65+","repeats=0.0","compared=-1.00","images=0.1","row=2","id=000000000000"))
+        eq(raw(row,bind.replace(Regex("${bad.substringBefore('=')}=[^ ]+"), bad),images), row, "bad binds $bad")
+    val pair = "$row\n$bind"
+    for (bad in listOf("r/1x1/R8/0x1234", "r/1x1/R8/functionName", "r/1x1/R8/cs_user", "r/1x1/R8/between",
+        "r/1x1/0xabcdef/output", "r/1x1/user@email/output","r/1x1/R8/shadow*4","r/1x1/R8/ui*0","w/1x1/R8/ui*3 name=alice"))
+        eq(raw(row,bind,images.substringBefore("list=")+"list="+bad), pair, "reject untrusted list $bad")
+    for (bad in listOf(images.dropLast(1),images.replace("1/1","2/1"),images.replace("3/3","3/4"),
+        images.replace("row=1","row=2"),images.replace("id=19467ad528a3","id=000000000000")))
+        eq(raw(row,bind,bad),pair,"broken source metadata")
+    for (origin in "output unseen shadow depth gbuffer scene screen post ui compute post_compute copy upscale present cs_abcdef012345".split(' ')) {
+        val line = images.substringBefore("list=")+"list=rw/32x48/R_16.0/$origin*3"
+        eq(raw(row,bind,line), "$pair\n$line", "source $origin and multiplicity")
+    }
+    val partial = images.substringBefore("listed=")+"listed=2/3 list=bound/32x48/R16Float/unseen*2"
+    check("Partially verified" in parse(listOf(row,bind,partial)).text, "truncated native list")
+    val noPct = large.replace(Regex("_pct=[^ ]+"),"_pct=unsupported")
+    eq(raw(noPct),noPct,"unsupported percentages")
+    check("Unknown" in parse(listOf(noPct)).text,"unknown percentage display")
+    for (bad in listOf(large.replace("61.2","100.1"),large.replace("min_mib=1","min_mib=2"),
+        large.replace("3100.0","3100"),large.dropLast(1),large+" extra=yes")) eq(raw(bad),"","reject bad memory record")
+
+    // Four full windows with repeated IDs, all 16 rows and three image parts per row.
+    val full = (1..16).flatMap { rank ->
+        fun at(s: String) = s.replace("row=1 ", "row=$rank ")
+        listOf(at(row),at(many)) + listOf("shadow","cs_19467ad528a3","unseen").mapIndexed { i, origin ->
+            at(images.substringBefore("part="))+"part=${i+1}/3 listed=3/3 list=r/1536x1536/Depth32Float/$origin"
+        }
+    } + large
+    eq(full.size, 81, "maximum extra lines")
+    val old = listOf(frame,gpu,thermal,sync,barriers,bandwidth,pacing,total,part,top,samples,compute)
+    val v12 = "${perf}gpu_compute_detail span=30s top=1 id=19467ad528a3 times=1.00 ms=unsupported group=8x8x1 threads=1280x720x1 same=0.00 waves=fixed images=0 tables=0"
+    val legacy = parse(old + v12)
+    check("Incomplete" !in legacy.text && "Repeats/frame" !in legacy.text && "image lists" !in legacy.text,
+        "legacy zeroes do not establish coverage or repeats")
+    val windows = (1..4).map { n ->
+        old + v12 + full.map { it.replace("work=5 ", "work=$n ") }
+    }
+    val file = File.createTempFile("gpu-v2", ".log")
+    try {
+        file.writeText(windows.flatMap { it + first + second }.joinToString("\n"))
+        val result = SessionSummary.read(file)
+        val expected = windows.takeLast(3).joinToString("\n\n") { (it + memory).joinToString("\n") }
+        eq(result.gpu, expected, "three complete windows reach the clipboard payload in order")
+        eq(result.gpu.lines().count { "check=gpu_compute_sources " in it }, 144, "all sources preserved")
+        check("16 of 16" in result.text, "complete three-part lists")
+        eq(parse(windows.last()+old).gpu.substringAfterLast("\n\n"),old.joinToString("\n"),"new rows reset")
+    } finally { file.delete() }
+}
+
+private fun testDispatchReports() {
+    val detail = "${perf}gpu_compute_detail span=30s frames=110 timing=shared dispatches=101.33 kinds=48 left_out=0"
+    val dispatch = "${perf}gpu_compute_detail span=30s top=1 id=deb78e9a11ef times=3.90 ms=unsupported group=16x16x1 threads=1536x1536x1 same=0.00 waves=fixed images=2 tables=0"
+    val images = "${perf}gpu_compute_images span=30s id=deb78e9a11ef part=1/1 list=r/1536x1536/Depth32Float/m0+1/l0+1/t/compressed,w/1536x1536/R32Float/m0+1/l4+1/s/plain"
+    val access = "${perf}gpu_memory_access span=30s draws=3211.0 kverts=5200.0 cached_kverts=900.0 cached_index_kverts=300.0 pulled_kverts=150.0 depth_kverts=3976.1 depth_cached_kverts=700.0"
+    val waves = "${perf}gpu_waves span=30s state=one_size free_fragment=0 kept_fragment=0 free_compute=0 kept_compute=0"
+    val memory = "${perf}gpu_memory_options span=30s mip_storage=plain mip_plain=12 mip_plain_mib=40.5 mip_left=0 mip_left_mib=0.0 shared_buffers=cached shared_cached=900 shared_cached_mib=640.0 shared_uncached=5 shared_uncached_mib=0.1"
+    val old = listOf(frame,gpu,thermal,sync,barriers,bandwidth,pacing,total,part,top,samples,compute)
+    fun report(lines: List<String>) = SessionSummary.collect(lines.asSequence())
+    val previous = report(old)
+    eq(previous.gpu,old.joinToString("\n"),"old timed report unchanged")
+    check("Incomplete" !in previous.text,"no warnings for absent optional diagnostics")
+    val example = old + listOf(detail,dispatch,images,access,waves,memory)
+    val result = report(example)
+    eq(result.gpu,example.joinToString("\n"),"handoff examples in native order")
+    check("one_size (unchanged)" in result.text && "cached" in result.text && "700.0" in result.text &&
+        "1536x1536x1  ·  unsupported" in result.text,"actual GPU states and unavailable time")
+    val split = detail.replace("shared","split")
+    val items = images.substringAfter(" list=").split(",")
+    val prefix = images.substringBefore("1/1 list=")
+    val first = prefix + "1/2 list=" + items.first()
+    val second = prefix + "2/2 list=" + items.last()
+    val ranked = (1..10).flatMap { rank ->
+        val grid = if (rank == 10) "indirect" else "${rank}x64x1"
+        val row = dispatch.replace("top=1","top=$rank").replace("1536x1536x1",grid)
+            .replace("unsupported","1.23").replace("fixed","driver").replace("tables=0","tables=1")
+        if (rank == 1) listOf(row,first,second) else listOf(row,images.replace("1536x1536","${rank}x64"))
+    }
+    val actual = memory.replace("buffers=cached","buffers=uncached_large").replace("storage=plain","storage=other")
+    val full = old + split + ranked + listOf(access,waves.replace("one_size","on"),actual)
+    val file = File.createTempFile("field-dispatch",".log")
+    try {
+        val windows = (1..4).map { full.joinToString("\n").replace("left_out=0","left_out=$it") }
+        file.writeText(windows.joinToString("\n"))
+        val read = SessionSummary.read(file)
+        eq(read.gpu,windows.takeLast(3).joinToString("\n\n"),"three windows with repeated IDs, multiple parts and top 10")
+        check("10. deb78e9a11ef  ·  indirect  ·  1.23 ms" in read.text && "ratios only" in read.text &&
+            "uncached_large" in read.text && "other" in read.text,"split summary includes actual settings")
+    } finally { file.delete() }
+    eq(report(full+old).text.substringBefore("\n\n"),previous.text.replace("1/1","2/2"),"no stale detail in new window")
+    eq(report(full+old).gpu.substringAfterLast("\n\n"),previous.gpu,"no stale raw GPU rows")
+    val three = listOf("rw","w","bound").mapIndexed { i,mode ->
+        prefix + "${i+1}/3 list=$mode/16x16/R32Float/m1+1/l0+2/st/unknown"
+    }
+    val many = listOf(detail,dispatch.replace("images=2","images=5")) + three
+    eq(report(many).gpu,many.joinToString("\n"),"native list may omit images after part three")
+    for (row in listOf(detail,dispatch,access,waves,memory)) {
+        for (bad in listOf(row.substringBeforeLast(" "),row+" extra=private",row+" span=30s",row.dropLast(1)+"!"))
+            eq(report(listOf(frame,bad)).gpu,frame,"reject missing, extra, duplicate or malformed fields")
+    }
+    for (bad in listOf(detail.replace("shared","other"), detail.replace("101.33","101"),
+        dispatch.replace("top=1","top=11"),dispatch.replace("top=1","top=0"),
+        dispatch.replace("deb78e9a11ef","private_name"),dispatch.replace("16x16x1","16x16"),
+        dispatch.replace("1536x1536x1","x64"),dispatch.replace("unsupported","1.2"),
+        dispatch.replace("fixed","function"),dispatch.replace("tables=0","tables=2"),
+        access.replace("3211.0","3211"),access.replace("700.0","NaN"),waves.replace("one_size","always"),
+        memory.replace("plain mip","unknown mip"),memory.replace("buffers=cached","buffers=other"),memory.dropLast(1)))
+        eq(report(listOf(frame,bad,images)).gpu,frame,"reject invalid detail and unattached images")
+    // Exercise the native trace boundary with cumulative counts from a synthetic long run.
+    val large = actual.replace("storage=other","storage=plain").replace("plain=12 ","plain=12345 ")
+        .replace("40.5","12345.0").replace("cached=900","cached=123456").replace("640.0","12345.0")
+        .replace("uncached=5","uncached=12345").replace("uncached_mib=0.1","uncached_mib=123456.0")
+    eq(report(listOf(large)).gpu,large,"large complete memory counters")
+    eq(report(listOf(waves,large.take(256+"FKH3 ".length))).gpu,waves,"never guess a clipped MiB value")
+    for (state in listOf("on","off","one_size","unsupported")) {
+        val row = waves.replace("one_size",state)
+        eq(report(listOf(row)).gpu,row,"waves result $state")
+    }
+    val alternate = memory.replace("buffers=cached","buffers=uncached").replace("storage=plain","storage=all")
+    eq(report(listOf(alternate)).gpu,alternate,"read other native policies without offering them as trials")
+    val start = listOf(detail,dispatch)
+    for (bad in listOf(images.dropLast(1),images.replace("deb78e9a11ef","0123456789ab"),
+        images.replace("1/1","2/1"),images.replace("1/1","1/4"),images.replace("m0+1","m0"),
+        images.replace("Depth32Float","user@host"),images+" name=private",second,
+        dispatch.replace("top=1","top=2").dropLast(1)+"\n"+images,
+        dispatch.replace("top=1","top=2").replace("tables=0","tables=0 tables=0")+"\n"+images))
+        eq(report(start+bad.lines()).gpu,start.joinToString("\n"),"reject malformed or misattributed image parts")
+    eq(report(start+first+second.replace("2/2","2/3")).gpu,(start+first).joinToString("\n"),"stable part count")
+    stringsLanguage = "ko"
+    check("변경 없음" in report(example).text && "시간 비율만" in report(full).text &&
+        "효과 미확인" in GpuTrial.SHARED_BUFFERS.hint && "그림자" in GpuTrial.COMPRESS_MIP_STORAGE.hint,
+        "Korean diagnostic and safety hints")
+    stringsLanguage = "en"
+}
+
 private fun testGpuWindows() {
     val all = listOf(frame,gpu,thermal,sync,barriers,bandwidth,pacing,total,part) +
         (1..8).map { top.replace("top=1","top=$it") } + listOf(samples,compute)
@@ -705,6 +1019,9 @@ private fun testGpuWindows() {
             }
         }
         eq(SessionSummary.read(file).gpu,windows.takeLast(3).joinToString("\n\n"),"three intact reports beyond the last 2 MiB")
+        // The prefix can cross the 64 KiB read boundary. A final line needs no trailing newline.
+        file.writeText("x\n".repeat(32762) + "tag  FF" + frame + "\r\n" + "driver " + gpu)
+        eq(SessionSummary.read(file).gpu,"$frame\n$gpu","recognize a split prefix and skip unrelated lines")
     } finally { file.delete() }
     val next = SessionSummary.collect((all+listOf(frame,gpu)).asSequence())
     eq(next.gpu.substringAfterLast("\n\n"),"$frame\n$gpu","previous details cleared at next frame")
@@ -747,11 +1064,45 @@ private fun testGpuWindows() {
     check("MACHLATOR_SPARE_BARRIERS=1" in SessionSummary.collect(sequenceOf(GpuTrial.SPARE.record())).applied.orEmpty(),"spare recorded")
 }
 
+private fun testHudSensors() {
+    val s = HudSensors()
+    val file = java.io.File.createTempFile("fk-sensors", ".txt")
+    try {
+        val start = "178 (a) worker (b)) S 4 5 6 7 8 9 10 11 12 13 "
+        file.writeText(start + "19 123 16 17\n")
+        eq(s.ticks(file), 142L, "utime + stime after complex task name")
+        for (value in listOf("19 12", "x 12\n", "1 -9\n", "1\n", "9223372036854775807 1\n", "1".repeat(2200) + " 2\n")) {
+            file.writeText(start + value)
+            eq(s.ticks(file), -1L, "reject short, oversized or malformed task")
+        }
+        file.writeText("51250\n")
+        eq(s.temperature(file), 51.25, "millidegrees")
+        file.writeText("-7\n")
+        eq(s.temperature(file), -7.0, "reuse after long line")
+        file.writeText(" 48000 ")
+        eq(s.temperature(file), 48.0, "sensor with no newline")
+        file.writeText("220000\n")
+        eq(s.temperature(file), null, "out of range")
+        file.writeText("n/a\n")
+        eq(s.temperature(file), null, "sensor not supported")
+    } finally {
+        file.delete()
+    }
+    eq(s.ticks(file), -1L, "task exited")
+    val proc = java.io.File("/proc/self/stat")
+    if (proc.canRead()) check(s.ticks(proc) >= 0, "host process ticks")
+}
+
 fun main() {
+    testHudSensors()
     testKoreanPatch()
     testGpuWindows()
+    testDispatchTrials()
+    testDispatchReports()
+    testComputeRows()
     testGpuCandidates()
     testSixty()
+    testHudUpdates()
     testHudRows()
     testGraphicsAutosave()
     testFieldGraphics()

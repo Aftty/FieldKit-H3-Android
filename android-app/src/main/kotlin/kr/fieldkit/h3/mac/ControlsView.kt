@@ -67,6 +67,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
             chosen = emptyList()
             gathering = false
             engine.setProfile(v)
+            startCursorPolling()
             applyLayout()
             onSelectionChanged?.invoke(chosen)
         }
@@ -91,6 +92,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
             field = v
             engine.reset()
             engine.enabled = v
+            startCursorPolling()
             wake()
             updatePointer()
         }
@@ -273,8 +275,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
             if (field == v) return
             field = v
             engine.reset()
-            removeCallbacks(poller)
-            if (v && isAttachedToWindow) post(poller)
+            if (v) startCursorPolling() else stopCursorPolling()
             updatePointer()
         }
 
@@ -286,10 +287,29 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
         if (at != -1L) engine.pointerWarped(Float.fromBits((at ushr 32).toInt()), Float.fromBits(at.toInt()))
     }
 
+    private var pollPosted = false
+
+    private fun startCursorPolling() {
+        if (!pollPosted && active && !offline && engine.needsCursorPoll && isAttachedToWindow)
+            pollPosted = post(poller)
+    }
+
+    private fun stopCursorPolling() {
+        if (pollPosted) removeCallbacks(poller)
+        pollPosted = false
+    }
+
     private val poller = object : Runnable {
         override fun run() {
-            if (!active) return
-            if (offline) return
+            pollPosted = false
+            if (!active || offline || !engine.needsCursorPoll) return
+            if (engine.escapeMenu && !editing) {
+                engine.observeEscapeCursor(FieldRuntime.nativeGetCursorMode() != 2)
+                if (!engine.escapeMenu) {
+                    wake()
+                    invalidate()
+                }
+            }
             if (engine.directTouch && !editing) {
                 engine.changeMode(FieldRuntime.nativeGetCursorMode() != 2)
             }
@@ -310,7 +330,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
                 }
             }
             updatePointer()
-            postDelayed(this, POLL_MS)
+            if (engine.needsCursorPoll) pollPosted = postDelayed(this, POLL_MS)
         }
     }
 
@@ -323,7 +343,9 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
     private fun lookOfState(): Int {
         var h = if (engine.hidden) 1 else 0
         if (engine.rmbArmed) h += 2
-        for (it in engine.items) {
+        val controls = engine.items
+        for (i in controls.indices) {
+            val it = controls[i]
             h = h * 31 + (if (it.pressed) 1 else 0) + (if (it.latched) 2 else 0) + (if (it.running) 4 else 0) + (it.sector + 1) * 8 +
                 (if (it.engaged) 64 else 0)
         }
@@ -383,15 +405,12 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         wake()
-        if (active) {
-            removeCallbacks(poller)
-            post(poller)
-        }
+        startCursorPolling()
     }
 
     override fun onDetachedFromWindow() {
         removeCallbacks(fadeOut)
-        removeCallbacks(poller)
+        stopCursorPolling()
         removeCallbacks(ticker)
         ticking = false
         super.onDetachedFromWindow()
@@ -411,7 +430,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
             animate().cancel()
         }
         alpha = if (editing) 1f else baseAlpha
-        if (!editing && autoHideMs > 0 && engine.pointerCount == 0 &&
+        if (!editing && !engine.escapeMenu && autoHideMs > 0 && engine.pointerCount == 0 &&
             engine.items.none { it.latched && it.el.press == ControlElement.Press.LONG_LOCK }) postDelayed(fadeOut, autoHideMs)
     }
 
@@ -419,12 +438,27 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
 
     private var pointerIds = IntArray(10)
 
+    private fun escapeChanged() {
+        startCursorPolling()
+        if (engine.escapeMenu)
+            android.widget.Toast.makeText(context, str(R.string.fk_esc_navigation), android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    fun keyboardEscape() {
+        if (!active || editing || !engine.switchEscapeMenu()) return
+        escapeChanged()
+        updatePointer()
+        wake()
+        invalidate()
+    }
+
     private fun controlTouch(ev: MotionEvent): Boolean {
         var redraw = true
         // Same monotonic time base as the ticker, unaffected by delays in the UI queue.
         val now = ev.eventTime
         followGameCursor()
         val wasDirect = engine.directTouch
+        val wasMenu = engine.escapeMenu
         if (wasDirect && !offline && ev.actionMasked == MotionEvent.ACTION_DOWN)
             engine.changeMode(FieldRuntime.nativeGetCursorMode() != 2)
         when (ev.actionMasked) {
@@ -444,11 +478,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
                 val count = ev.pointerCount
                 if (count > pointerIds.size) pointerIds = IntArray(count)
                 for (i in 0 until count) pointerIds[i] = ev.getPointerId(i)
-                redraw = engine.syncPointers(pointerIds, now, count)
-                // Dispatch every finger even if an earlier one already requested a redraw.
-                for (i in 0 until count) {
-                    if (engine.pointerMove(pointerIds[i], ev.getX(i), ev.getY(i), now)) redraw = true
-                }
+                redraw = engine.movePointers(pointerIds, count, now, { ev.getX(it) }, { ev.getY(it) })
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val i = ev.actionIndex
@@ -459,7 +489,9 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
             }
             MotionEvent.ACTION_CANCEL -> engine.reset()
         }
+        if (wasMenu != engine.escapeMenu) escapeChanged()
         if (wasDirect != engine.directTouch && !offline) {
+            startCursorPolling()
             val msg = if (engine.directTouch) "Direct touch on. Tap the controller to switch back." else "Touch controls on"
             android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
         }
@@ -864,15 +896,28 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
         painter.keyboardLayout = engine.isKbm
         painter.layerOn = engine.layerOn
         // Areas first, so the things standing on them are drawn over their outlines.
+        val controls = engine.items
         for (pass in 0..1) {
-            for (it in engine.items) {
+            for (i in controls.indices) {
+                val it = controls[i]
                 if ((pass == 0) != it.el.isZone) continue
                 if (if (editing) !inView(it) else !engine.shown(it)) continue
-                painter.draw(canvas, it, !editing && engine.active(it), engine.stickRadius(it))
+                val label = if (editing || !engine.escapeMenu) null else when (engine.menuButton(it)) {
+                    PadButtons.A -> "Enter"
+                    PadButtons.B -> "Esc"
+                    PadButtons.MENU -> str(R.string.fk_esc_return_pad)
+                    PadButtons.LB -> "PgUp"
+                    PadButtons.RB -> "PgDn"
+                    else -> null
+                }
+                painter.draw(canvas, it, !editing && engine.active(it), engine.stickRadius(it), label)
             }
         }
         if (!editing) {
-            for (it in engine.items) if (it.isWheel && it.pressed) painter.drawWheelRing(canvas, it)
+            for (i in controls.indices) {
+                val item = controls[i]
+                if (item.isWheel && item.pressed) painter.drawWheelRing(canvas, item)
+            }
             // Menus of a keyboard-and-mouse layout: where the cursor is (the game's own cursor image is not drawn here).
             if ((engine.isKbm || engine.directTouch) && engine.menuMode && !engine.steering && engine.cursorX >= 0f && SystemClock.uptimeMillis() < engine.cursorShownUntil) {
                 stroke.pathEffect = null

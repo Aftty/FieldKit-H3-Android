@@ -656,6 +656,8 @@ class FieldActivity : Activity() {
         text(content,str(R.string.fk_graphics_auto_save),14,muted,5)
         val grid = GridLayout(this).apply { columnCount=2 }
         add(content,grid,12)
+        val sustained=TextView(this).apply { setTextColor(muted); textSize=14f }
+        add(content,sustained,6)
         val size=choice(str(R.string.fk_resolution),sizes.map{"${it.second} × ${it.third}"},sizes.indexOfFirst{it.third==setup.renderHeight})
         val fps=choice(str(R.string.fk_frame_limit),rates.map{if(it==0)str(R.string.fk_off) else "$it FPS"},rates.indexOf(live.fpsLimit))
         val floor=choice(str(R.string.fk_adaptive_resolution_minimum),listOf(str(R.string.fk_off)),0)
@@ -669,7 +671,8 @@ class FieldActivity : Activity() {
                 setPadding(dp(4),dp(8),dp(4),dp(8))
                 minHeight=dp(68)
                 grid.addView(this,GridLayout.LayoutParams().apply {
-                    columnSpec=GridLayout.spec(GridLayout.UNDEFINED,1f)
+                    val span=if(preset==FieldPreset.SUSTAINED) 2 else 1
+                    columnSpec=GridLayout.spec(GridLayout.UNDEFINED,span,1f)
                     width=0
                     setMargins(dp(3),dp(3),dp(3),dp(3))
                 })
@@ -688,6 +691,8 @@ class FieldActivity : Activity() {
         fun refreshChoices() {
             val height=sizes[size.selectedItemPosition].third
             val selected=FieldPreset.match(height,rates[fps.selectedItemPosition])
+            sustained.visibility=if(selected==FieldPreset.SUSTAINED) View.VISIBLE else View.GONE
+            sustained.text=str(R.string.fk_sustained_hint)
             for ((preset,btn) in shortcuts) {
                 btn.isSelected=preset==selected
                 btn.setTextColor(if(btn.isSelected) white else muted)
@@ -695,7 +700,8 @@ class FieldActivity : Activity() {
                     shape(if(btn.isSelected) red else Color.rgb(48,48,59),12),null)
             }
             val comparison=GpuTrial.entries[trial.selectedItemPosition]
-            warning.text=comparison.hint
+            warning.text=if(comparison==GpuTrial.TIMERFD && rates[fps.selectedItemPosition]!=60)
+                str(R.string.fk_timerfd_inactive) else comparison.hint
             val canScale=live.aspectMode==LiveSettings.ASPECT_16_9 && live.frameGen==0
             val next=if(canScale && comparison==GpuTrial.BASE) FieldAdaptive.floors(height) else listOf(0)
             if(next!=options) {

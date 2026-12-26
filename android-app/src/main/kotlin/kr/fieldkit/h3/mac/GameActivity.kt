@@ -17,6 +17,7 @@ import android.os.Process
 import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
+import android.hardware.display.DisplayManager
 import android.hardware.input.InputManager
 import android.view.Gravity
 import android.view.KeyEvent
@@ -212,6 +213,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
     // [4]: frames added by frame generation (cumulative), [5]: stub shaders, [6]: GPU busy ns seen from the CPU
     private val perfStats = LongArray(7)
+    private val hudFrames = HudFrameText()
     private var stubToastShown = false
     private var fgWindowMs = 0L
     private var fgWindowFrames = 0L
@@ -249,6 +251,13 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private var sentDisplayHz = 0f
     // Display mode asked for while the game runs (0 = none asked yet), and the surface whose frame-rate vote was set
     // (updatePreferredDisplayMode).
+    private val panelModes = PanelModes()
+    private val panelListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayChanged(displayId: Int) = panelModes.invalidate(displayId)
+        override fun onDisplayRemoved(displayId: Int) = panelModes.invalidate(displayId)
+        override fun onDisplayAdded(displayId: Int) = panelModes.invalidate(displayId)
+    }
+    private var requestedDisplayId = -1
     private var requestedModeId = 0
     private var votedSurface: Surface? = null
     private var votedSurfaceHz = 0f
@@ -374,7 +383,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
      */
     private fun startNote(line: String) = FieldRuntime.nativeLogLine("Before the game started: $line")
 
-    /** Sensor value in degrees C (sysfs reports millidegrees on Qualcomm, degrees on some sensors). */
     /**
      * Once per run, into the runtime log: how the previous game process ended. A log that stops without a crash report (friends' logs 2026-11-30 and 2026-12-03:
      * the first intro frames, then back to the launcher) can be an outside kill, the game's own exit or a lost tail;
@@ -420,13 +428,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             " rss ${r.rss / 1024} MiB, pss ${r.pss / 1024} MiB" + (r.description?.let { " | $it" } ?: "")
     }
 
-    private fun readTempC(f: File): Double? = try {
-        val raw = f.readText().trim().toLong()
-        val c = if (raw > 1000 || raw < -1000) raw / 1000.0 else raw.toDouble()
-        if (c > -40.0 && c < 150.0) c else null
-    } catch (_: Exception) {
-        null
-    }
+    private val sensors = HudSensors()
+    private fun readTempC(f: File): Double? = sensors.temperature(f)
 
     /**
      * The hottest sensor of a kind, without a lone spike: one Snapdragon core sensor can read ~105 °C for a moment
@@ -435,19 +438,30 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
      * a real heat-up moves the neighbouring cores too and is shown.
      */
     private fun maxTempC(zones: List<File>?): Double? {
-        val all = zones?.mapNotNull { readTempC(it) }?.sortedDescending() ?: return null
-        if (all.isEmpty()) return null
-        if (all.size >= 3 && all[0] - all[1] > TEMP_SPIKE_C) {
+        if (zones == null) return null
+        var hottest = Double.NEGATIVE_INFINITY
+        var second = Double.NEGATIVE_INFINITY
+        var count = 0
+        for (zone in zones) {
+            val c = readTempC(zone) ?: continue
+            count++
+            if (c >= hottest) {
+                second = hottest
+                hottest = c
+            } else if (c > second) second = c
+        }
+        if (count == 0) return null
+        if (count >= 3 && hottest - second > TEMP_SPIKE_C) {
             val now = SystemClock.uptimeMillis()
             if (now - lastSpikeLogAt > 60_000L) {
                 lastSpikeLogAt = now
                 FieldRuntime.nativeLogLine(String.format(Locale.US,
                     "HUD: temperature spike skipped: one sensor at %.1f C, the next hottest at %.1f C (%d sensors; logged once a minute)",
-                    all[0], all[1], all.size))
+                    hottest, second, count))
             }
-            return all[1]
+            return second
         }
-        return all[0]
+        return hottest
     }
     private var lastSpikeLogAt = Long.MIN_VALUE / 2
 
@@ -500,7 +514,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 else -> it.text()
             }
         }
-        val (cpuText, gpuText, battText) = listOf(tempValue(cpu, false), tempValue(gpu, false), tempValue(batt, true))
+        val cpuText = tempValue(cpu, false)
+        val gpuText = tempValue(gpu, false)
+        val battText = tempValue(batt, true)
         runOnUiThread {
             hud.put(HudItem.CPU_TEMP, cpuText)
             hud.put(HudItem.GPU_TEMP, gpuText)
@@ -563,10 +579,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         var top = 0L
         for (t in tasks) {
             val tid = t.name.toIntOrNull() ?: continue
-            val s = runCatching { File(t, "stat").readText() }.getOrNull() ?: continue
-            // Fields after the name in parentheses (the name may hold spaces): state is field 3, utime 14, stime 15.
-            val f = s.substring(s.lastIndexOf(')') + 2).split(' ')
-            val v = (f.getOrNull(11)?.toLongOrNull() ?: continue) + (f.getOrNull(12)?.toLongOrNull() ?: 0L)
+            val v = sensors.ticks(File(t, "stat"))
+            if (v < 0) continue
             ticks[tid] = v
             val before = threadTicks[tid] ?: continue
             if (v - before > top) top = v - before
@@ -691,6 +705,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
+        panelModes.invalidate()
         if (newConfig.orientation != android.content.res.Configuration.ORIENTATION_LANDSCAPE) return
         if (turning) {
             // The new shape arrives when the system starts its animation of the turn: the picture goes after it.
@@ -889,14 +904,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             // Frame count and draws per second are in the log ("Present frame" lines), not on screen.
             // JNI counts generated frames, but not successful presents. Only the FKH3 report measures out_fps.
             val field = fieldRun != null
-            if (hud.shows(HudItem.FPS)) {
-                val fpsStr = "${fpsX10 / 10}.${fpsX10 % 10}"
-                hud.put(HudItem.FPS, if (field) "Render $fpsStr fps$drawableLabel" else "$fpsStr fps")
-            }
-            if (hud.shows(HudItem.FRAME_TIME)) {
-                val ms = if (fpsX10 > 0) String.format(Locale.US, str(R.string.time_ms), 10_000.0 / fpsX10) else str(R.string.ms)
-                hud.put(HudItem.FRAME_TIME, ms)
-            }
+            if (hud.shows(HudItem.FPS))
+                hud.put(HudItem.FPS, hudFrames.fps(fpsX10, if (field) drawableLabel else null))
+            if (hud.shows(HudItem.FRAME_TIME))
+                hud.put(HudItem.FRAME_TIME, hudFrames.frameTime(fpsX10, str(R.string.time_ms), str(R.string.ms)))
             if (hud.shows(HudItem.GENERATED)) {
                 // LSFG stands in for FSR 3.1 while the game gives no motion vectors.
                 val fg = if (fgRate > 0.5) {
@@ -955,6 +966,16 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             caps?.desiredMaxAverageLuminance ?: 0f, caps?.desiredMinLuminance ?: 0f)
     }
 
+    private fun panelChoice(d: android.view.Display) = panelModes.get(d.displayId) {
+        val cur = d.mode
+        buildList {
+            for (m in d.supportedModes) {
+                if (m.physicalWidth == cur.physicalWidth && m.physicalHeight == cur.physicalHeight)
+                    add(PanelModes.Mode(m.modeId, m.refreshRate))
+            }
+        }
+    }
+
     /**
      * While the game runs, the display stays at its fastest mode at the current resolution (120 / 144 / 165 Hz ...
      * whatever the panel has), asked for twice:
@@ -971,28 +992,27 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private fun updatePreferredDisplayMode() {
         if (psoWarmupOnly || gameReturned) return
         val d = display ?: return
-        val cur = d.mode
-        val sameSize = d.supportedModes.filter {
-            it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight
-        }
-        val fastest = sameSize.maxByOrNull { it.refreshRate } ?: return
-        if (fastest.modeId != requestedModeId) {
-            requestedModeId = fastest.modeId
+        val choice = panelChoice(d) ?: return
+        val fastest = choice.fastest
+        if (requestedDisplayId != d.displayId || fastest.id != requestedModeId) {
+            requestedDisplayId = d.displayId
+            requestedModeId = fastest.id
             val lp = window.attributes
-            lp.preferredDisplayModeId = fastest.modeId
+            lp.preferredDisplayModeId = fastest.id
             window.attributes = lp
-            val rates = sameSize.map { String.format(Locale.US, "%.0f", it.refreshRate) }.distinct().joinToString(" / ")
+            val cur = d.mode
+            val rates = choice.available.map { String.format(Locale.US, "%.0f", it.hz) }.distinct().joinToString(" / ")
             FieldRuntime.nativeLogLine(
                 String.format(
                     Locale.US,
                     "Display mode: the game runs at the fastest mode %d (%.0f Hz, %dx%d; modes at this size: %s Hz; " +
                         "now %.0f Hz), the game's surface votes for the same rate - the system may keep a lower rate " +
                         "(refresh-rate setting, battery saver, heat)",
-                    fastest.modeId, fastest.refreshRate, cur.physicalWidth, cur.physicalHeight, rates, d.refreshRate,
+                    fastest.id, fastest.hz, cur.physicalWidth, cur.physicalHeight, rates, d.refreshRate,
                 ),
             )
         }
-        voteSurfaceFrameRate(fastest.refreshRate)
+        voteSurfaceFrameRate(fastest.hz)
     }
 
     /** Frame-rate vote of the game's surface (see updatePreferredDisplayMode); again for every new surface. */
@@ -1237,7 +1257,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         gyroAim = GyroAim(this) { yaw, pitch, dt -> controlsView.gyro(yaw, pitch, dt) }
         // A connected keyboard and mouse: the mouse's arrow lies over the controls, under the panel and the editor.
         keyMouse = KeyboardMouse(this, surfaceView, gamePlays = { gameTakesInput() }, runtimeAlive = { launched && !gameReturned },
-            onUsed = { keyMouseUsed() }, onSettings = { if (settingsPanel.isShown) settingsPanel.hide() else openSettings() })
+            onUsed = { keyMouseUsed() }, onEscape = { keyboardEscape() }, onSettings = { if (settingsPanel.isShown) settingsPanel.hide() else openSettings() })
         root.onCapturedPointer = { ev -> keyMouse.onCaptured(ev) }
         root.addView(keyMouse.focusHolder, FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START))
         root.addView(
@@ -1326,6 +1346,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             settingsPanel.root,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
+        getSystemService(DisplayManager::class.java)?.registerDisplayListener(panelListener, perfHandler)
         (getSystemService(Context.INPUT_SERVICE) as InputManager).registerInputDeviceListener(inputListener, perfHandler)
         refreshControllers(announce = false)
 
@@ -1608,6 +1629,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
      * and no mouse turns the camera with a finger.
      */
     private fun keyMouseUsed() {
+        // Hiding the controls resets them. Keep touch navigation when switching to real arrow keys.
+        if (controlsView.engine.escapeMenu) return
         if (!keyMouseAnnounced) {
             keyMouseAnnounced = true
             Toast.makeText(this, str(R.string.keyboard_and_mouse_play_in_the), Toast.LENGTH_LONG).show()
@@ -1616,6 +1639,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             SystemClock.uptimeMillis() - lastFingerMs < FINGER_RESTS_MS) return
         keyMouseInUse = true
         applyPadSettings()
+    }
+
+    private fun keyboardEscape() {
+        if (!live.padEnabled || physicalConnected || !controlsView.engine.hasEscapeNavigation) return
+        if (keyMouseInUse) {
+            keyMouseInUse = false
+            applyPadSettings()
+        }
+        controlsView.keyboardEscape()
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -1748,6 +1780,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (quitting) return if (event.isSystem || loadingView.asks && !PhysicalGamepad.isController(event.device)) super.dispatchKeyEvent(event) else true
         // Escape on a keyboard closes the panel or the layout editor, as Back does.
         if (event.keyCode == KeyEvent.KEYCODE_ESCAPE && (settingsPanel.isShown || editor.isShown || Sheet.layer != null)) {
+            if (event.action == KeyEvent.ACTION_UP) keyMouse.onKey(event)
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) handleBack()
             return true
         }
@@ -1775,6 +1808,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onDestroy() {
+        getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(panelListener)
         (getSystemService(Context.INPUT_SERVICE) as InputManager).unregisterInputDeviceListener(inputListener)
         if (Build.VERSION.SDK_INT >= 34) hdrRatioListener?.let { l -> runCatching { display?.unregisterHdrSdrRatioChangedListener(l) } }
         // The HUD updater re-posts itself every 250 ms and holds this Activity: it stops with the window (a recreated
@@ -1789,6 +1823,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     override fun surfaceCreated(holder: SurfaceHolder) {
         // A new layer behind the same Surface object: its frame-rate vote is set again on the next HUD tick.
         votedSurface = null
+        panelModes.invalidate()
         if (launched) {
             // Back from the background (possibly in a recreated activity): hand the new surface to the running game.
             FieldRuntime.nativeSurfaceAvailable(holder.surface)
@@ -1825,10 +1860,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         sentDisplayHz = displayHz  // the start value goes through nativeRunGame; changes through checkDisplayRate
         FieldRuntime.nativeSetFpsLimit(if (psoWarmupOnly) 0 else live.fpsLimit)
         // The fastest mode the game's window asks for (updatePreferredDisplayMode), not what the launcher's screen ran at.
-        val panelHz = display?.let { d ->
-            d.supportedModes.filter { it.physicalWidth == d.mode.physicalWidth && it.physicalHeight == d.mode.physicalHeight }
-                .maxOfOrNull { it.refreshRate }
-        } ?: displayHz
+        val panelHz = display?.let { panelChoice(it)?.fastest?.hz } ?: displayHz
         FieldRuntime.nativeSetGameScreenRate(live.toldScreenHz(panelHz))
         FieldRuntime.nativeSetThermalGuard(!psoWarmupOnly && live.thermalGuard)
         FieldRuntime.nativeSetCompileMode(live.compileMode)
@@ -1992,6 +2024,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onResume() {
         super.onResume()
+        panelModes.invalidate()
         resumed = true
         // The layouts may have been changed on the game's page of the launcher meanwhile.
         if (::controls.isInitialized && ::editor.isInitialized && !editor.isShown && ControlStore.changedElsewhere(this)) {

@@ -303,6 +303,8 @@ class ControlsEngine(private val sink: ControlSink) {
 
     var items: List<Item> = emptyList()
         private set
+    private var sticks = emptyList<Item>()
+    private var touchpads = emptyList<Item>()
     var profile: ControlProfile? = null
         private set
 
@@ -333,6 +335,41 @@ class ControlsEngine(private val sink: ControlSink) {
 
     /** A keyboard-and-mouse layout while the game's cursor is free: a finger is the cursor, or steers the pointer ([pointerMouse]). */
     var menuMode = true
+
+    // The FieldKit Esc button opens a keyboard menu even with a virtual controller connected.
+    // Wait for a free -> locked cursor transition. A stale locked sample cannot close it.
+    var escapeMenu = false
+        private set
+    // Both the overlay button and a physical keyboard enter the same navigation mode.
+    // The caller owns the Escape key event, so switching here never emits a second press.
+    internal val hasEscapeNavigation: Boolean get() = !hidden &&
+        profile?.type == ControlProfile.Type.GAMEPAD && profile?.template in ControlTemplates.fieldTemplates
+
+    internal fun switchEscapeMenu(): Boolean {
+        if (!enabled || !hasEscapeNavigation) return false
+        val entering = !escapeMenu
+        reset()
+        escapeMenu = entering
+        return true
+    }
+
+    private var sawFreeCursor = false
+    private val arrows = intArrayOf(MacKeys.UP, MacKeys.DOWN, MacKeys.LEFT, MacKeys.RIGHT)
+
+    fun observeEscapeCursor(free: Boolean) {
+        if (!escapeMenu) return
+        if (free) sawFreeCursor = true else if (sawFreeCursor) reset()
+    }
+
+    // Use the underlying binding even while the button is holding its temporary keyboard action.
+    fun menuButton(item: Item): Int? {
+        if (!escapeMenu || item.el.bind != ControlElement.Bind.PAD_BUTTON) return null
+        return when (val code = item.el.codes.firstOrNull()) {
+            PadButtons.A, PadButtons.B, PadButtons.LB, PadButtons.RB, PadButtons.MENU -> code
+            else -> null
+        }
+    }
+
     /**
      * What a finger does with a free cursor. Off (touch): the cursor is under the finger, a tap clicks there. On
      * (mouse): the pointer stays on screen and a finger steers it from anywhere, as on a laptop's trackpad: a tap
@@ -365,6 +402,9 @@ class ControlsEngine(private val sink: ControlSink) {
     var toGame: ((Float, Float) -> Pair<Float, Float>)? = null
 
     val isKbm: Boolean get() = profile?.type == ControlProfile.Type.KBM
+
+    // Ordinary gamepad input has no cursor lock or mouse position to track.
+    internal val needsCursorPoll: Boolean get() = isKbm || directTouch || escapeMenu
 
     /** The mouse mode is at work: the pointer is on screen and fingers steer it. */
     val steering: Boolean get() = pointerMouse && isKbm && menuMode
@@ -401,6 +441,8 @@ class ControlsEngine(private val sink: ControlSink) {
     fun rebuild() {
         reset()
         items = profile?.elements?.map { Item(it) } ?: emptyList()
+        sticks = items.filter { it.isStick }
+        touchpads = items.filter { it.isTouchpad }
         hasPad = items.any { usesPad(it.el) }
         // Without its button the controls could not be brought back.
         if (items.none { it.el.bind == ControlElement.Bind.HIDE_CONTROLS }) hidden = false
@@ -466,6 +508,8 @@ class ControlsEngine(private val sink: ControlSink) {
         if (!enabled) return false
         if (it.isService) return true
         if (hidden) return directTouch && it.el.isEscapeButton && profile?.template in ControlTemplates.fieldTemplates
+        if (escapeMenu) return it.el.isEscapeButton || menuButton(it) != null ||
+            (it.isStick && (it.el.bind == ControlElement.Bind.PAD_DPAD || it.el.bind == ControlElement.Bind.PAD_STICK_LEFT))
         if (!isKbm) return true
         if (steering) {
             // The pointer needs the layout's mouse buttons in menus too; its right button replaces "the next tap is one".
@@ -494,8 +538,15 @@ class ControlsEngine(private val sink: ControlSink) {
 
     // Two controls may hold the same key (a run button and a stick's edge): it goes up when the last one lets go.
     private val keyRefs = HashMap<Int, Int>()
+
+    /** Offline controls test only. Show the actual menu keys, without polling the game. */
+    fun menuKeys(): String = if (escapeMenu) keyRefs.keys.joinToString("  ") { MacKeys.name(it) } else ""
+
     private val mouseRefs = HashMap<Int, Int>()
     private val padRefs = HashMap<Int, Int>()
+    // Keep digital buttons separate from the D-pad axes recomputed per move.
+    // Only the first press and the last release of a shared binding change a bit.
+    private var heldButtons = 0
     private var hasPad = false
     private var padDirty = false
     private var lastMask = 0
@@ -517,7 +568,13 @@ class ControlsEngine(private val sink: ControlSink) {
         when (a.type) {
             ControlAction.Type.KEY -> if (ref(keyRefs, a.code, down)) sink.key(a.code, down)
             ControlAction.Type.MOUSE -> if (ref(mouseRefs, a.code, down)) sink.mouseButton(a.code, down)
-            ControlAction.Type.PAD -> if (ref(padRefs, a.code, down)) padDirty = true
+            ControlAction.Type.PAD -> if (ref(padRefs, a.code, down)) {
+                if (a.code in 0..31) {
+                    val bit = 1 shl a.code
+                    heldButtons = if (down) heldButtons or bit else heldButtons and bit.inv()
+                }
+                padDirty = true
+            }
             ControlAction.Type.WHEEL_UP -> if (down) sink.mouseScroll(0f, 1f)
             ControlAction.Type.WHEEL_DOWN -> if (down) sink.mouseScroll(0f, -1f)
         }
@@ -554,24 +611,17 @@ class ControlsEngine(private val sink: ControlSink) {
     private fun flushPad() {
         if (!padDirty) return
         padDirty = false
-        if (!hasPad && !gyroToStick()) return
-        var mask = 0
-        var lt = 0f
-        var rt = 0f
-        if (padRefs.isNotEmpty()) for (code in padRefs.keys) {
-            when (code) {
-                PadButtons.LT -> lt = 1f
-                PadButtons.RT -> rt = 1f
-                in 0..31 -> mask = mask or (1 shl code)
-            }
-        }
+        if (escapeMenu || (!hasPad && !gyroToStick())) return
+        var mask = heldButtons
+        val lt = if (padRefs.containsKey(PadButtons.LT)) 1f else 0f
+        val rt = if (padRefs.containsKey(PadButtons.RT)) 1f else 0f
         var lx = 0f
         var ly = 0f
         var rx = 0f
         var ry = 0f
-        // items is array-backed. Avoid fresh iterators on each unbuffered motion report.
-        for (i in items.indices) {
-            val it = items[i]
+        // Only these controls can contribute axes. Rebuilt with the layout, never per report.
+        for (i in sticks.indices) {
+            val it = sticks[i]
             when (it.el.bind) {
                 ControlElement.Bind.PAD_DPAD -> {
                     if (it.ny > 0.5f) mask = mask or (1 shl PadButtons.UP)
@@ -608,8 +658,8 @@ class ControlsEngine(private val sink: ControlSink) {
             }
         }
         // Keep the sustained turn independent of the event rate, the gyro and trigger swipes.
-        for (i in items.indices) {
-            val item = items[i]
+        for (i in touchpads.indices) {
+            val item = touchpads[i]
             if (!item.turning || item.pointer < 0) continue
             val distance = hypot(item.nx, item.ny)
             if (distance <= 0.16f) continue
@@ -673,9 +723,8 @@ class ControlsEngine(private val sink: ControlSink) {
 
     /** A finger of [e] moved by ([dxPx], [dyPx]): turn the camera with what the control looks through. */
     private fun look(e: ControlElement, dxPx: Float, dyPx: Float) {
-        val aiming = padRefs.containsKey(PadButtons.LT) || (isKbm && items.any {
-            it.el.gyro && (it.pressed || it.latched)
-        })
+        if (dxPx == 0f && dyPx == 0f) return
+        val aiming = padRefs.containsKey(PadButtons.LT) || (isKbm && aimHeld())
         val k = lookScale() * e.sens / 100f * (if (aiming) aimSens / 100f else 1f)
         val dx = dxPx * k * (if (e.invertX) -1f else 1f)
         val dy = dyPx * k * (if (e.invertY) -1f else 1f)
@@ -694,6 +743,7 @@ class ControlsEngine(private val sink: ControlSink) {
     }
 
     private fun moveCamera(item: Item, x: Float, y: Float) {
+        if (x == item.lastX && y == item.lastY) return
         val radius = item.turnRadius
         if (radius > 0f) {
             val dx = x - item.downX
@@ -741,28 +791,33 @@ class ControlsEngine(private val sink: ControlSink) {
             vx /= len
             vy /= len
         }
+        if (s.nx == vx && s.ny == vy) return
         s.nx = vx
         s.ny = vy
         stickChanged(s)
     }
 
+    private fun stickKeys(s: Item, codes: IntArray) {
+        if (codes.size < 4) return
+        for (i in 0..3) {
+            val down = s.pointer >= 0 && when (i) {
+                0 -> s.ny > KEY_THRESHOLD
+                1 -> s.ny < -KEY_THRESHOLD
+                2 -> s.nx < -KEY_THRESHOLD
+                else -> s.nx > KEY_THRESHOLD
+            }
+            if (down == s.dirs[i]) continue
+            s.dirs[i] = down
+            if (ref(keyRefs, codes[i], down)) sink.key(codes[i], down)
+        }
+    }
+
     private fun stickChanged(s: Item) {
+        if (escapeMenu) return stickKeys(s, arrows)
         val e = s.el
         val held = s.pointer >= 0
         when (e.bind) {
-            ControlElement.Bind.KEYS_STICK -> {
-                val c = e.codes
-                if (c.size >= 4) {
-                    val want = booleanArrayOf(held && s.ny > KEY_THRESHOLD, held && s.ny < -KEY_THRESHOLD,
-                        held && s.nx < -KEY_THRESHOLD, held && s.nx > KEY_THRESHOLD)
-                    for (i in 0..3) {
-                        if (want[i] != s.dirs[i]) {
-                            s.dirs[i] = want[i]
-                            hold(ControlAction.key(c[i]), want[i])
-                        }
-                    }
-                }
-            }
+            ControlElement.Bind.KEYS_STICK -> stickKeys(s, e.codes)
             ControlElement.Bind.PAD_STICK_LEFT, ControlElement.Bind.PAD_STICK_RIGHT, ControlElement.Bind.PAD_DPAD -> padDirty = true
             else -> {}
         }
@@ -801,6 +856,15 @@ class ControlsEngine(private val sink: ControlSink) {
     }
 
     private fun press(b: Item, pointer: Int, x: Float, y: Float, now: Long) {
+        val nav = menuButton(b)
+        if (nav == PadButtons.MENU) {
+            // Explicit exit for games which do not relock the cursor, without reopening the menu.
+            reset()
+            sink.haptic()
+            return
+        }
+        val fieldEsc = b.el.isEscapeButton && (escapeMenu || b.el.id == "esc") && switchEscapeMenu()
+        if (fieldEsc) pointers += pointer
         b.pointer = pointer
         b.pressed = true
         b.downX = x
@@ -812,6 +876,19 @@ class ControlsEngine(private val sink: ControlSink) {
         b.sector = -1
         sink.haptic()
         val e = b.el
+        if (fieldEsc || nav != null) {
+            val key = when (nav) {
+                PadButtons.A -> MacKeys.ENTER
+                PadButtons.LB -> 116 // Page Up
+                PadButtons.RB -> 121 // Page Down
+                else -> MacKeys.ESCAPE
+            }
+            b.pressAs = ControlElement.Press.HOLD
+            val action = ControlAction.key(key)
+            b.held += action
+            hold(action, true)
+            return
+        }
         if (e.isEscapeButton || b.padCode(layerOn) == PadButtons.MENU || b.padCode(layerOn) == PadButtons.OPTIONS) {
             for (item in items) if (item.pressAs == ControlElement.Press.LONG_LOCK && item.engaged) letGo(item)
         }
@@ -1309,12 +1386,27 @@ class ControlsEngine(private val sink: ControlSink) {
         return null
     }
 
-    /** Always forward movement. Return true when the overlay needs repainting. */
-    fun pointerMove(id: Int, x: Float, y: Float, now: Long): Boolean {
+    /** One Android MOVE describes all fingers at the same instant. Publish analog axes
+     * together, before returning to Android. Lost pointers and button edges stay immediate. */
+    internal inline fun movePointers(ids: IntArray, count: Int, now: Long,
+                                     x: (Int) -> Float, y: (Int) -> Float): Boolean {
+        var redraw = syncPointers(ids, now, count)
+        for (i in 0 until count) {
+            if (moveOne(ids[i], x(i), y(i), now, batch = true)) redraw = true
+        }
+        flushPad()
+        return redraw
+    }
+
+    /** Single movement, including its pad update. */
+    fun pointerMove(id: Int, x: Float, y: Float, now: Long): Boolean = moveOne(id, x, y, now, batch = false)
+
+    private fun moveOne(id: Int, x: Float, y: Float, now: Long, batch: Boolean): Boolean {
         val held = heldBy(id)
         if (held != null) {
             val e = held.el
             var redraw = false
+            val oldEdge = held.edgeHeld
             when {
                 held.isService -> {
                     val inside = held.hit(x, y, unit * 2f)
@@ -1326,9 +1418,8 @@ class ControlsEngine(private val sink: ControlSink) {
                     val ny = held.ny
                     val ox = held.ox
                     val oy = held.oy
-                    val edge = held.edgeHeld
                     updateStick(held, x, y)
-                    redraw = nx != held.nx || ny != held.ny || ox != held.ox || oy != held.oy || edge !== held.edgeHeld
+                    redraw = nx != held.nx || ny != held.ny || ox != held.ox || oy != held.oy || oldEdge !== held.edgeHeld
                 }
                 held.isTouchpad -> {
                     val turning = held.turning
@@ -1361,7 +1452,7 @@ class ControlsEngine(private val sink: ControlSink) {
                         held.lastY = y
                     }
                 }
-                e.aim -> {
+                !escapeMenu && e.aim -> {
                     // Fire and aim: the binding stays held, and from a small move on the finger turns the camera.
                     if (!held.aiming && hypot(x - held.downX, y - held.downY) > AIM_SLOP_UNITS * unit) {
                         held.aiming = true
@@ -1374,20 +1465,23 @@ class ControlsEngine(private val sink: ControlSink) {
                         held.lastY = y
                     }
                 }
-                e.bind == ControlElement.Bind.PAD_BUTTON && e.press == ControlElement.Press.HOLD -> {
+                !escapeMenu && e.bind == ControlElement.Bind.PAD_BUTTON && e.press == ControlElement.Press.HOLD -> {
                     // Sliding a finger between pad buttons moves the press (like a real thumb roll).
-                    val over = items.firstOrNull {
-                        it !== held && it.el.bind == ControlElement.Bind.PAD_BUTTON && it.el.press == ControlElement.Press.HOLD &&
-                            !it.el.aim && it.pointer < 0 && shown(it) && it.hit(x, y, unit * 0.5f)
-                    }
-                    if (over != null) {
+                    for (i in items.indices) {
+                        val over = items[i]
+                        if (over === held || over.pointer >= 0 || over.el.bind != ControlElement.Bind.PAD_BUTTON ||
+                            over.el.press != ControlElement.Press.HOLD || over.el.aim ||
+                            !shown(over) || !over.hit(x, y, unit * 0.5f)) continue
                         release(held, false, now)
                         press(over, id, x, y, now)
                         redraw = true
+                        break
                     }
                 }
             }
-            flushPad()
+            // A stationary button may be between the two sticks in Android's pointer order.
+            if (!batch || oldEdge !== held.edgeHeld || (redraw && (held.isDpad || e.bind == ControlElement.Bind.PAD_BUTTON)))
+                flushPad()
             return redraw
         }
         if (id == lookPointer) {
@@ -1476,7 +1570,22 @@ class ControlsEngine(private val sink: ControlSink) {
      */
     fun syncPointers(ids: IntArray, now: Long, count: Int = ids.size): Boolean {
         if (pointers.isEmpty()) return false
-        if (pointers.size == 1 && count == 1 && ids[0] in pointers) return false
+        if (pointers.size == count) {
+            if (count == 1 && ids[0] in pointers) return false
+            // Movement plus aim is the common unbuffered multi-touch path. Android
+            // may reorder indices. Duplicate IDs still need the lost-pointer check.
+            if (count == 2 && ids[0] != ids[1] && ids[0] in pointers && ids[1] in pointers) return false
+            if (count in 3..32) {
+                // Android pointer IDs are 0..31. Leave unusual IDs and duplicates to the recovery path.
+                var mask = 0
+                for (i in 0 until count) {
+                    val id = ids[i]
+                    if (id !in 0..31 || id !in pointers) break
+                    mask = mask or (1 shl id)
+                }
+                if (mask.countOneBits() == count) return false
+            }
+        }
         fun missing(id: Int): Boolean {
             for (i in 0 until count) if (ids[i] == id) return false
             return true
@@ -1496,11 +1605,21 @@ class ControlsEngine(private val sink: ControlSink) {
 
     private var lastTick = 0L
 
-    /** Whether [tick] has work: something is held, repeating, playing or still moving. */
+    /** Android delivers pointer changes directly. Static pad holds need no 8 ms wakeups. */
     val busy: Boolean
-        get() = pointers.isNotEmpty() || macros.isNotEmpty() || taps.isNotEmpty() || cursorPending ||
-            swipes.any { it.x != 0f || it.y != 0f || it.accX != 0f || it.accY != 0f } ||
-            items.any { it.latched && it.el.press == ControlElement.Press.TURBO }
+        get() {
+            if (macros.isNotEmpty() || taps.isNotEmpty() || cursorPending) return true
+            for (s in swipes) if (s.x != 0f || s.y != 0f || s.accX != 0f || s.accY != 0f) return true
+            if (pointers.isEmpty() || escapeMenu) return false
+            for (i in items.indices) {
+                val item = items[i]
+                if (!item.pressed) continue
+                if (item.pressAs == ControlElement.Press.LONG_LOCK && item.engaged && !item.latched) return true
+                if (item.el.press == ControlElement.Press.TURBO) return true
+                if (item.el.bind == ControlElement.Bind.MOUSE_STICK && (item.nx != 0f || item.ny != 0f)) return true
+            }
+            return false
+        }
 
     /** Called every few milliseconds while [busy]: turbo, macros, taps, mouse sticks, swipes through a stick. */
     fun tick(now: Long) {
@@ -1515,7 +1634,10 @@ class ControlsEngine(private val sink: ControlSink) {
     private fun tickNow(now: Long, dtMs: Long) {
         val dt = dtMs / 1000f
         if (cursorPending && now >= cursorPressAt) pressCursorButton()
-        for (it in items) {
+        if (escapeMenu) return
+        val controls = items
+        for (i in controls.indices) {
+            val it = controls[i]
             val e = it.el
             if (it.pressed) lockIfDue(it, now)
             if (e.press == ControlElement.Press.TURBO && it.pressed && !it.isService && !it.isWheel && !it.isStick && !it.isTouchpad &&
@@ -1594,8 +1716,16 @@ class ControlsEngine(private val sink: ControlSink) {
 
     private fun gyroActive(): Boolean {
         if (!enabled || gyroMode == GYRO_OFF || profile == null) return false
-        if (directTouch || (isKbm && menuMode)) return false
-        return gyroMode == GYRO_ALWAYS || items.any { it.el.gyro && (it.pressed || it.latched) }
+        if (escapeMenu || directTouch || (isKbm && menuMode)) return false
+        return gyroMode == GYRO_ALWAYS || aimHeld()
+    }
+
+    private fun aimHeld(): Boolean {
+        for (i in items.indices) {
+            val item = items[i]
+            if (item.el.gyro && (item.pressed || item.latched)) return true
+        }
+        return false
     }
 
     /**
@@ -1621,8 +1751,11 @@ class ControlsEngine(private val sink: ControlSink) {
             val dy = -pitch * GYRO_POINTS_PER_RAD * k * dt
             if (dx != 0f || dy != 0f) sink.mouseMove(dx, dy)
         } else {
-            gyroX = (yaw * k / GYRO_FULL_RATE).coerceIn(-1f, 1f)
-            gyroY = (pitch * k / GYRO_FULL_RATE).coerceIn(-1f, 1f)
+            val x = (yaw * k / GYRO_FULL_RATE).coerceIn(-1f, 1f)
+            val y = (pitch * k / GYRO_FULL_RATE).coerceIn(-1f, 1f)
+            if (x == gyroX && y == gyroY) return
+            gyroX = x
+            gyroY = y
             padDirty = true
             flushPad()
         }
@@ -1632,6 +1765,9 @@ class ControlsEngine(private val sink: ControlSink) {
 
     /** Neutral state to the game: keys, buttons, latches, sticks, macros and the cursor released. */
     fun reset() {
+        escapeMenu = false
+        sawFreeCursor = false
+        lastTick = 0L
         for (it in items) {
             it.pressed = false
             it.latched = false
@@ -1656,6 +1792,7 @@ class ControlsEngine(private val sink: ControlSink) {
         for (b in mouseRefs.keys.toList()) sink.mouseButton(b, false)
         mouseRefs.clear()
         padRefs.clear()
+        heldButtons = 0
         for (s in swipes) {
             s.accX = 0f
             s.accY = 0f

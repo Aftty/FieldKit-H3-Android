@@ -64,6 +64,13 @@ std::atomic<uint32_t> g_fps_limit{0};  // frames per second, 0 = off
 std::atomic<int64_t> g_paced_period_ns{0};
 // Detect late limiter wakeups and cap changes between the two samples of a report.
 std::atomic<uint64_t> g_late_wakes{0}, g_limit_changes{0};
+std::atomic<uint64_t> g_standard_waits{0}, g_timer_waits{0}, g_fallback_waits{0};
+
+perf::WaitTotals frame_perf::wait_totals() {
+    constexpr auto r = std::memory_order_relaxed;
+    return {g_waits_ns[stage0::kPaceInFlight].load(r), g_waits_ns[stage0::kPaceFpsLimit].load(r),
+            g_waits_ns[stage0::kPaceAcquire].load(r), g_overshoot_ns.load(r)};
+}
 std::atomic<int64_t> g_last_thermal_ns{0};
 
 // Battery saver of the game's frame generation (MetalDebugOptions::mtlfx_fg_eco): the game frame period it asks for
@@ -184,6 +191,7 @@ void pace_next_drawable() {
     if (thermal_period) g_last_thermal_ns.store(now0, std::memory_order_relaxed);
     const int64_t eco_period = std::max<int64_t>(mtlfx_fg ? fg_eco::game_period_ns(now0) : 0, thermal_period);
     int64_t deadline_ns;
+    bool trial = false;
     {
         std::lock_guard lock(s_mtx);
         {
@@ -257,11 +265,26 @@ void pace_next_drawable() {
             deadline_ns = s_target_ns;
         }
         if (deadline_ns <= now) return;
+        static const bool use_timer = [] {
+            const char* v = std::getenv("MACHLATOR_H3_TIMERFD");
+            return v && std::strcmp(v, "1") == 0;
+        }();
+        trial = use_timer && limit == 60 && !fg && !thermal_period && !by_timer;
     }
+    using frameworks::vsync::LimitWait;
     const int64_t t0 = mono_now_ns();
-    if (frameworks::vsync::sleep_to_slot(t0, deadline_ns, ::clock_nanosleep)) {
+    const auto method = frameworks::vsync::wait_for_limit(t0, deadline_ns, trial, [](int64_t target) {
+        thread_local frameworks::vsync::DeadlineTimer timer;
+        return timer.wait(target);
+    }, ::clock_nanosleep);
+    if (method != LimitWait::skipped) {
         const int64_t woke = mono_now_ns();
-        if (woke - deadline_ns >= 1'000'000) g_late_wakes.fetch_add(1, std::memory_order_relaxed);
+        const int64_t late = std::max<int64_t>(0, woke - deadline_ns);
+        auto& counter = method == LimitWait::timer ? g_timer_waits :
+                        method == LimitWait::fallback ? g_fallback_waits : g_standard_waits;
+        counter.fetch_add(1, std::memory_order_relaxed);
+        frame_perf::g_overshoot_ns.fetch_add(static_cast<uint64_t>(late), std::memory_order_relaxed);
+        if (late >= 1'000'000) g_late_wakes.fetch_add(1, std::memory_order_relaxed);
         stage0::note_pace(stage0::kPaceFpsLimit, t0, woke);
     }
 }

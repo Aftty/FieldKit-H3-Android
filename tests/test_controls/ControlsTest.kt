@@ -639,7 +639,8 @@ private fun testShooterKbm() {
     e.pointerDown(6, mx, my, t)
     e.pointerMove(6, mx + r, my, t + 10)
     check(0 in rec.mouse && MacKeys.D in rec.keys, "two fingers hold fire and D")
-    e.syncPointers(intArrayOf(6), t + 20)
+    check(!e.syncPointers(intArrayOf(6, 5), t + 12), "reordered fingers still hold both actions")
+    check(e.syncPointers(intArrayOf(6, 6), t + 20), "a duplicate ID does not hide a lost finger")
     check(0 !in rec.mouse && MacKeys.D in rec.keys, "a lost finger lets go of fire; the other keeps D")
     e.syncPointers(IntArray(0), t + 30)
     check(rec.idle, "all fingers lost: nothing held")
@@ -759,6 +760,23 @@ private fun testShooterPad() {
     e.pointerDown(1, aim.cx, aim.cy, t + 60)
     e.pointerUp(1, aim.cx, aim.cy, t + 80)
     check(rec.idle, "toggle off: neutral")
+
+    // Two fingers sharing one digital binding. The second release and reset
+    // must clear the cached bit, including when another trigger is active.
+    val original = crouch.el.codes[0]
+    crouch.el.codes[0] = PadButtons.A
+    e.pointerDown(1, jump.cx, jump.cy, t)
+    e.pointerDown(2, crouch.cx, crouch.cy, t + 1)
+    e.pointerUp(1, jump.cx, jump.cy, t + 2)
+    eq(rec.buttons, 1 shl PadButtons.A, "the other finger still holds A")
+    e.pointerUp(2, crouch.cx, crouch.cy, t + 3)
+    check(rec.idle, "the last release clears A")
+    crouch.el.codes[0] = original
+    e.pointerDown(1, crouch.cx, crouch.cy, t + 4)
+    e.pointerDown(2, fire.cx, fire.cy, t + 5)
+    check(rec.buttons == 1 shl PadButtons.B && rec.pad[6] == 1f, "B and trigger coexist")
+    e.reset()
+    check(rec.idle, "reset clears digital and analog holds")
 
     // The d-pad: eight directions.
     val dpad = e.item("dpad")
@@ -1706,7 +1724,147 @@ private fun testFieldTouch() {
         check(e.directTouch && r.idle, "$key panel switch releases trigger")
         e.setDirectTouch(false)
         check(!e.hidden && !e.directTouch && r.idle, "$key panel switch restores pad")
+        check(!e.needsCursorPoll, "ordinary pad has no cursor polls")
         e.reset()
+    }
+}
+
+private fun testKeyboardEscapeMenu() {
+    for (template in ControlTemplates.fieldTemplates.keys) {
+        val touch = Recorder()
+        val hardware = KeyMouseRecorder()
+        val engine = engineFor(ControlTemplates.fieldProfile(template), touch)
+        val keys = KeyboardLogic(hardware) { engine.switchEscapeMenu() }
+        val esc = HardwareKeys.macKey(1)
+        val down = HardwareKeys.macKey(108)
+        if (engine.isKbm) {
+            keys.down(esc, 0)
+            keys.up(esc)
+            check(!engine.escapeMenu && hardware.log == listOf("+Esc", "-Esc"), "keyboard layout keeps Esc")
+            continue
+        }
+        val stick = engine.item(if (template == "fieldXbox") "lstick" else "move")
+        val a = engine.item("a")
+        engine.pointerDown(4, stick.cx, stick.cy, 1)
+        engine.pointerMove(4, stick.cx, stick.cy - engine.stickRadius(stick), 2)
+        check(!touch.idle, "movement before keyboard Escape")
+        keys.down(esc, 0)
+        keys.down(esc, 0)
+        check(engine.escapeMenu && engine.needsCursorPoll && touch.idle, "keyboard enters and resets touches once")
+        check(keys.up(esc) && hardware.log == listOf("+Esc", "-Esc"), "one real Escape pair")
+        check(touch.log.none { "Esc" in it }, "no synthetic Escape")
+        engine.pointerUp(4, stick.cx, stick.cy, 3)
+        keys.down(down, 0)
+        check(down in hardware.keys && engine.escapeMenu, "real arrow works after Escape")
+        keys.up(down)
+        engine.pointerDown(1, a.cx, a.cy, 4)
+        check(touch.keys == setOf(MacKeys.ENTER), "touch selection still works")
+        keys.down(esc, 0)
+        keys.up(esc)
+        check(!engine.escapeMenu && touch.idle && hardware.keys.isEmpty(), "keyboard returns and releases touch Enter")
+        engine.pointerUp(1, a.cx, a.cy, 5)
+        engine.pointerDown(2, a.cx, a.cy, 6)
+        eq(touch.buttons, 1 shl PadButtons.A, "gameplay restored after real Escape")
+        engine.pointerUp(2, a.cx, a.cy, 7)
+        engine.setDirectTouch(true)
+        keys.down(esc, 0)
+        keys.releaseAll()
+        check(!engine.escapeMenu && engine.directTouch && hardware.keys.isEmpty(), "direct touch preserved across focus loss")
+        engine.setDirectTouch(false)
+        engine.enabled = false
+        check(!engine.switchEscapeMenu() && !engine.escapeMenu, "disabled overlay stays disabled")
+    }
+}
+
+private fun testEscapeNavigation() {
+    for (id in ControlTemplates.fieldTemplates.keys) {
+        val r = Recorder()
+        val e = engineFor(ControlTemplates.fieldProfile(id), r)
+        val esc = e.items.single { it.el.isEscapeButton }
+        var t = 100L
+        fun down(b: ControlsEngine.Item, pointer: Int = 1) = e.pointerDown(pointer, b.cx, b.cy, t++)
+        fun up(b: ControlsEngine.Item, pointer: Int = 1) = e.pointerUp(pointer, b.cx, b.cy, t++)
+        fun tap(b: ControlsEngine.Item) { down(b); up(b) }
+        if (id == "fieldMouse") {
+            tap(esc)
+            check(!e.escapeMenu && r.idle, "keyboard profile keeps normal Esc")
+            check(e.needsCursorPoll, "keyboard and mouse track cursor mode")
+            continue
+        }
+        val stick = e.item(if (id == "fieldXbox") "lstick" else "move")
+        val dpad = e.items.single { it.el.bind == ControlElement.Bind.PAD_DPAD }
+        val a = e.item("a")
+        val b = e.item("b")
+        val menu = e.item("menu")
+        down(b)
+        t += 700
+        up(b)
+        down(stick, 3)
+        e.pointerMove(3, stick.cx, stick.cy - e.stickRadius(stick), t++)
+        check(!r.idle && b.latched, "gamepad held before Esc")
+        check(!e.busy, "a held stick and a latched B need no periodic work")
+        tap(esc)
+        up(stick, 3)
+        check(e.escapeMenu && r.idle && !b.latched, "$id Esc releases all old touches")
+        check(e.needsCursorPoll, "Esc starts tracking cursor relock")
+        e.observeEscapeCursor(false)
+        check(e.escapeMenu, "delayed cursor unlock must not immediately leave")
+        down(dpad)
+        e.pointerMove(1, dpad.cx, dpad.cy + e.stickRadius(dpad) * 0.8f, t++)
+        eq(r.keys, setOf(MacKeys.DOWN), "menu down")
+        down(stick, 2)
+        e.pointerMove(2, stick.cx, stick.cy + e.stickRadius(stick), t++)
+        up(dpad)
+        check(r.keys == setOf(MacKeys.DOWN) && r.buttons == 0 && r.pad.drop(1).all { it == 0f }, "same arrow held independently, no run or axis")
+        e.pointerMove(2, stick.cx + e.stickRadius(stick), stick.cy, t++)
+        eq(r.keys, setOf(MacKeys.RIGHT), "change direction")
+        up(stick, 2)
+        down(a)
+        check(r.keys == setOf(MacKeys.ENTER) && r.buttons == 0, "A selects")
+        eq(e.menuKeys(), MacKeys.name(MacKeys.ENTER), "offline monitor receives Enter")
+        up(a)
+        down(b)
+        t += 700
+        e.tick(t++)
+        check(r.keys == setOf(MacKeys.ESCAPE) && !b.latched, "B backs out without locking")
+        up(b)
+        check(e.escapeMenu && r.idle, "nested menus remain navigable")
+        for ((code, key) in listOf(PadButtons.LB to 116, PadButtons.RB to 121)) {
+            val page = e.items.single { e.menuButton(it) == code }
+            down(page)
+            eq(r.keys, setOf(key), "keyboard page navigation")
+            up(page)
+        }
+        eq(e.menuKeys(), "", "release all keys in monitor")
+        e.gyroMode = ControlsEngine.GYRO_ALWAYS
+        e.gyro(0.5f, -0.3f, 0.01f)
+        check(r.idle, "gyro cannot drive the pad behind the menu")
+        r.log.clear()
+        tap(menu)
+        check(!e.escapeMenu && r.log.isEmpty() && r.idle, "manual pad return sends no Menu or Esc")
+        down(a)
+        eq(r.buttons, 1 shl PadButtons.A, "gameplay restored")
+        check(!e.busy, "plain pad button needs no timer")
+        up(a)
+        tap(esc)
+        e.observeEscapeCursor(true)
+        down(a)
+        e.observeEscapeCursor(false)
+        up(a)
+        check(!e.escapeMenu && r.idle, "cursor relock releases Enter")
+        check(!e.needsCursorPoll, "relock stops gamepad cursor polls")
+        tap(esc)
+        tap(esc)
+        check(!e.escapeMenu && r.idle, "second Esc exits")
+        check(!e.needsCursorPoll, "second Esc stops gamepad cursor polls")
+        tap(esc)
+        down(b)
+        e.reset()
+        check(!e.escapeMenu && r.idle, "cancel while navigating")
+        e.setDirectTouch(true)
+        tap(esc)
+        check(!e.escapeMenu && e.directTouch && r.idle, "direct touch preserved")
+        check(e.needsCursorPoll, "direct touch keeps tracking cursor lock")
     }
 }
 
@@ -1780,6 +1938,7 @@ private fun testFieldLongLock() {
         eq(b.el.press, ControlElement.Press.LONG_LOCK, "$name long lock default")
         down(10)
         eq(rec.buttons, mask, "immediate B")
+        check(e.busy, "long lock must keep its deadline")
         up(559)
         check(rec.idle && !b.latched, "release short press")
         down(600)
@@ -1903,6 +2062,71 @@ private fun testFieldCamera() {
     }
 }
 
+private fun testMotionBatch() {
+    // Replay the same coordinates through the old single-pointer API and Android's batched move path.
+    for (template in listOf("field2", "field3", "field4")) {
+        val expected = Recorder()
+        val actual = Recorder()
+        val ref = engineFor(ControlTemplates.fieldProfile(template), expected)
+        val e = engineFor(ControlTemplates.fieldProfile(template), actual)
+        val stick = e.item("move")
+        val ids = intArrayOf(21, 31, 9, 17)
+        val xs = floatArrayOf(stick.cx, W * 0.60f, e.item("fire").cx, e.item("b").cx)
+        val ys = floatArrayOf(stick.cy, H * 0.44f, e.item("fire").cy, e.item("b").cy)
+        for (i in ids.indices) for (engine in listOf(ref, e)) engine.pointerDown(ids[i], xs[i], ys[i], 10L + i)
+        check(actual.pad[6] > 0f && actual.buttons != 0, "fire and B held in $template")
+        val start = actual.padSends
+        val prior = expected.padSends
+        val order = intArrayOf(0, 3, 1, 2)
+        val reordered = IntArray(4) { ids[order[it]] }
+        repeat(50) { n ->
+            val t = 100L + n
+            xs[1] = W * 0.60f + 82f + n % 15
+            ys[0] = stick.cy - 52f - n % 15
+            var repaint = false
+            for (i in ids.indices) if (ref.pointerMove(ids[i], xs[i], ys[i], t)) repaint = true
+            val changed = if (n % 2 == 0)
+                e.movePointers(ids, ids.size, t, { xs[it] }, { ys[it] })
+            else e.movePointers(reordered, 4, t, { xs[order[it]] }, { ys[order[it]] })
+            eq(changed, repaint, "redraw after all fingers")
+            check(expected.pad.contentEquals(actual.pad), "final axes and buttons match $template")
+        }
+        eq(actual.padSends - start, 50, "one coherent pad update per two-stick motion event")
+        check(expected.padSends - prior > 50, "fixture moves both sticks")
+        check(!e.movePointers(ids, 4, 170, { xs[it] }, { ys[it] }), "no repaint for stationary fingers")
+        eq(actual.padSends - start, 50, "no redundant pad report")
+        val duplicate = intArrayOf(ids[0], ids[1], ids[1], ids[3])
+        check(e.movePointers(duplicate, 4, 175, { xs[if (it == 2) 1 else it] }, { ys[if (it == 2) 1 else it] }),
+            "duplicate ID 31 cannot hide a missing trigger")
+        check(actual.pad[6] == 0f && actual.buttons != 0 && e.pointerCount == 3, "only the missing trigger released")
+        check(e.movePointers(ids, 2, 180, { xs[it] }, { ys[it] }), "missing B released")
+        check(actual.pad[6] == 0f && actual.buttons == 0 && e.pointerCount == 2, "no stale keys")
+        check(e.movePointers(ids, 0, 190, { error("stale x") }, { error("stale y") }), "all fingers gone")
+        check(actual.idle, "both sticks reset")
+
+        val dpad = e.items.single { it.el.bind == ControlElement.Bind.PAD_DPAD }
+        e.pointerDown(21, dpad.cx, dpad.cy, 200)
+        e.pointerDown(31, W * 0.60f, H * 0.44f, 201)
+        val before = actual.padSends
+        e.movePointers(ids, 2, 205, { if (it == 0) dpad.cx else W * 0.67f },
+            { if (it == 0) dpad.cy - e.stickRadius(dpad) else H * 0.44f })
+        eq(actual.padSends - before, 2, "D-pad press delivered before turn")
+        eq(actual.buttons, 1 shl PadButtons.UP, "D-pad remains held during turn")
+        e.reset()
+        check(actual.idle, "cancel after simultaneous move")
+
+    }
+    var calls = 0
+    val router = PadRouter(PadOutput { _,_,_,_,_,_,_ -> }, PadOutput { _,_,_,_,_,_,_ -> }) { calls++; true }
+    for (mode in listOf(PadMode.MOUSE, PadMode.GAMEPAD)) {
+        router.mode = mode
+        repeat(50) { router.state(0, 0f, 0f, 0f, 0f, 0f, 0f) }
+        eq(calls, 0, "fixed routing needs no JNI controller probe")
+    }
+    router.mode = PadMode.AUTO
+    check(calls > 0, "automatic routing still checks the game")
+}
+
 private fun testOverlayMotion() {
     val rec = Recorder()
     val e = engineFor(ControlTemplates.fieldProfile("field2"), rec)
@@ -1973,11 +2197,14 @@ private fun testTurnTuning() {
 }
 
 fun main() {
+    testMotionBatch()
     testOverlayMotion()
     testTurnTuning()
     testFieldLongLock()
     testFieldCamera()
     testFieldEscape()
+    testEscapeNavigation()
+    testKeyboardEscapeMenu()
     testFieldTouch()
     testPadHints()
     testFieldLayouts()

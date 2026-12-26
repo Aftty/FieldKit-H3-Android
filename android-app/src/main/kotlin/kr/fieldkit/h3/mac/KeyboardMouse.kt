@@ -45,6 +45,8 @@ class KeyboardMouse(
     private val runtimeAlive: () -> Boolean,
     /** A key or the mouse was used in the game. */
     private val onUsed: () -> Unit,
+    /** Only first presses routed to the game, after Android overlays have had their turn. */
+    onEscape: () -> Unit,
     /** Ctrl + Alt + M: the settings open or close. */
     private val onSettings: () -> Unit,
 ) : KeyMouseSink {
@@ -81,7 +83,7 @@ class KeyboardMouse(
         }
     }
 
-    private val keys = KeyboardLogic(this)
+    private val keys = KeyboardLogic(this, onEscape)
     private val mouse = MouseLogic(this)
     private val touchpad = TouchpadLogic(mouse)
     private val pad = PadMouseLogic(object : PadMouseSink {
@@ -451,12 +453,25 @@ class KeyboardMouse(
             if (ev.action == KeyEvent.ACTION_DOWN && ev.repeatCount == 0) onSettings()
             return true
         }
-        val key = HardwareKeys.macKey(ev.scanCode)
+        // Some Bluetooth and virtual keyboards expose navigation key codes with no scan code.
+        val key = if (ev.scanCode != 0) HardwareKeys.macKey(ev.scanCode) else when (ev.keyCode) {
+            KeyEvent.KEYCODE_ESCAPE -> MacKeys.ESCAPE
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> MacKeys.ENTER
+            KeyEvent.KEYCODE_DPAD_LEFT -> MacKeys.LEFT
+            KeyEvent.KEYCODE_DPAD_RIGHT -> MacKeys.RIGHT
+            KeyEvent.KEYCODE_DPAD_UP -> MacKeys.UP
+            KeyEvent.KEYCODE_DPAD_DOWN -> MacKeys.DOWN
+            KeyEvent.KEYCODE_PAGE_UP -> 116
+            KeyEvent.KEYCODE_PAGE_DOWN -> 121
+            else -> HardwareKeys.NONE
+        }
         if (key == HardwareKeys.NONE) return false
         if (ev.action == KeyEvent.ACTION_UP) return keys.up(key)
         if (!playing || ev.action != KeyEvent.ACTION_DOWN) return false
+        // Do not reopen a menu on key repeat after dismissing an Android sheet.
+        if (key == MacKeys.ESCAPE && ev.repeatCount > 0) return true
         keys.down(key, ev.unicodeChar)
-        onUsed()
+        if (key != MacKeys.ESCAPE) onUsed()
         return true
     }
 }

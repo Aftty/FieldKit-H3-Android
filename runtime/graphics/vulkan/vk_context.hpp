@@ -597,6 +597,23 @@ public:
     const void* wave64_stage_pnext(VkShaderStageFlagBits stage) const {
         return (wave64_pinned_stages_ & stage) ? &wave64_info_ : nullptr;
     }
+    // MACHLATOR_FREE_WAVES: the stages whose pipelines go without that size when their shader cannot tell how many lanes run
+    // together: VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT instead, and the driver picks (Turnip: 128
+    // lanes for a fragment / compute shader that needs few registers or little but 16-bit arithmetic). 0 = not asked for, or
+    // nothing to choose.
+    enum class FreeWaves : uint8_t { kOff, kUnsupported, kOneSize, kOn };
+    FreeWaves free_waves() const { return free_waves_; }
+    VkShaderStageFlags free_wave_stages() const { return free_wave_stages_; }
+    // MACHLATOR_COMPRESS_MIP_STORAGE: which of the storage images with more than one mip level keep the driver's compression
+    // (create_image takes it from all of them since a depth pyramid of R32Float came out empty on Turnip). kOther: those whose
+    // texel is not one 32-bit channel; kAll: those as well.
+    enum class MipStorage : uint8_t { kPlain, kOther, kAll };
+    static MipStorage mip_storage();
+    // Such images made so far, [0] without compression, [1] left to the driver.
+    struct MipStorageStats {
+        std::atomic<uint64_t> images[2]{}, bytes[2]{};
+    };
+    const MipStorageStats& mip_storage_stats() const { return mip_storage_stats_; }
     // Most invocations of a compute workgroup with the wave pinned to 64 (maxComputeWorkgroupSubgroups * 64), 0 = no
     // extra limit.
     uint32_t wave64_max_invocations() const { return wave64_max_invocations_; }
@@ -781,6 +798,9 @@ private:
     bool driver_is_turnip_ = false;
     bool driver_is_custom_ = false;  // the driver the launcher named is the one in use (create_instance)
     VkShaderStageFlags wave64_pinned_stages_ = 0;
+    VkShaderStageFlags free_wave_stages_ = 0;
+    MipStorageStats mip_storage_stats_;
+    FreeWaves free_waves_ = FreeWaves::kOff;
     uint32_t wave64_max_invocations_ = 0;
     uint32_t translated_subgroup_size_ = kTranslatorWave;
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave64_info_{

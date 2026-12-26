@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../../core/frame_times.hpp"
+#include "../../core/gpu_detail.hpp"
 #include "../../core/gpu_units.hpp"
 #include "../../loader/symbol_resolver.hpp"
 #include "../vulkan/vk_context.hpp"
@@ -170,8 +171,11 @@ void get_frame_perf_facts(FramePerfFacts& out);
 void get_frame_times(perf::Counts& game, perf::Counts& shown);
 // The size most draws of passes with colour and depth had since the last call (one caller).
 perf::SceneSizes::Top take_scene_size();
-// Where the GPU time of the measured frames since the last call went (MACHLATOR_GPU_PASS_CHECK; one caller).
-perf::GpuReport take_gpu_report();
+// Where the GPU time of the measured frames since the last call went (MACHLATOR_GPU_PASS_CHECK; one caller), and what the
+// dispatches and draws of the very same frames are made of (MACHLATOR_GPU_DETAIL).
+perf::GpuReport take_gpu_report(perf::GpuDetail* detail = nullptr);
+// What the options of the GPU work came to.
+perf::GpuOptions gpu_options();
 
 // Android surface lifecycle (JNI). surface_lost(): the SurfaceView went away (app in the background); called from
 // surfaceDestroyed, it releases the swapchain before it returns (GPU idle first). Until surface_available() hands over

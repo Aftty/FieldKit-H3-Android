@@ -21,10 +21,11 @@ Start with **Balanced**. You can change the resolution and frame limit independe
 | --- | --- | --- |
 | Battery saver | 960 × 540 | 30 |
 | Balanced | 1280 × 720 | 30 |
+| Long play | 1280 × 720 | 45 |
 | Performance | 1280 × 720 | 60 |
 | Quality | 1920 × 1080 | 30 |
 
-Actual frame rates vary by device, scene and temperature. **Status** shows rendered and displayed FPS separately and lets you copy up to 90 seconds of GPU measurements.
+Long play keeps thermal protection enabled. Frame pacing at 45 FPS depends on your display. Actual frame rates vary by device, scene and temperature. **Status** shows rendered and displayed FPS separately and lets you copy up to 90 seconds of GPU measurements.
 
 <details>
 <summary>How to read a GPU report</summary>
@@ -33,11 +34,13 @@ In **Graphics**, choose **Apply baseline A** to measure normal play. For a break
 
 - **Queue time** — In `gpu_queue`, `screen_ms` is the upper bound on time spent waiting for a screen image. It also includes GPU work, so subtracting it from `busy_ms` can underestimate rendering time.
 - **Render passes** — In `gpu_joins`, `ready` counts possible merges and `joined` counts actual merges. Both are per-frame averages.
+- **Compute dispatches** — Choose **Compute dispatch details** or **Time each dispatch** for a short diagnostic run. Timing each dispatch adds overhead. Compare relative times only. A partially verified image list can have missing entries.
 
 </details>
 
 ## Controls and language
 
+- **Pause menu** — On the default touch layout, press **Esc** on the screen or keyboard. Move with the D-pad or left stick, select with **A** and go back with **B**. Tap **Pad** to restore the touch controls if they don’t switch back automatically.
 - **Camera** — Swipe on the right to aim. Drag farther to keep turning and lift your finger to stop.
 - **Touch controls** — Hold **B** for 0.55 seconds to keep it pressed, then tap again to release. Customize the layout in **Controls → Edit buttons** or use a gamepad.
 - **Language** — Choose English, Korean or Automatic in **Settings**. For Korean game text, import your own compatible pack under **Settings → Korean game patch**, then set the in-game language to English.

@@ -83,14 +83,19 @@ class FieldAdaptive private constructor(private val ceiling: Int, private val fl
             reason = null
             return null
         }
-        // A 120 Hz request must not keep lowering resolution just because thermal protection
-        // capped this run. Moderate thermal pressure is handled by its own rule below.
+        // A 30 FPS thermal hold can already be active at Android LIGHT. Do not chase a
+        // higher target by dropping resolution when the frame rate is sitting at that cap.
         val goal = if (target > 0) target else 60
+        val nearHold = thermal == 1 && goal > 30 && fps10 in 290L..310L
+        // Conservative pixel-cost estimate for the NEXT size. At 540p, 60% GPU load
+        // could become 107% at 720p and immediately trigger another downshift.
+        val nextHeight = steps.getOrNull(steps.indexOf(height) + 1) ?: height
+        val roomToGrow = gpu * nextHeight * nextHeight <= 85 * height * height
         val cause = when {
             available < 1200 -> Cause.MEMORY
             thermal == 2 -> if (gpu >= 80) Cause.THERMAL else null
-            gpu >= 88 && fps10 < goal * 9 -> Cause.GPU
-            thermal <= 1 && available >= 2048 && gpu <= 60 && fps10 >= goal * 9.5 -> Cause.RECOVER
+            !nearHold && gpu >= 88 && fps10 < goal * 9 -> Cause.GPU
+            thermal == 0 && available >= 2048 && gpu <= 60 && roomToGrow && fps10 >= goal * 9.5 -> Cause.RECOVER
             else -> null
         }
         if (cause != reason) {

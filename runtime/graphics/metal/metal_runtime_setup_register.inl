@@ -3794,6 +3794,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             enc->vb_base_off[idx] = vo;
             enc->vb_end[idx] = vo + len;
             enc->vb_bytes_mask |= 1u << idx;
+            enc->detail.cached_slots &= ~(1u << idx);
             enc_set_vertex_stride(enc, stride, idx);
         }));
     objc::register_method(g_cls_render_enc, "setVertexBuffers:offsets:withRange:",
@@ -3820,6 +3821,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             enc->vb_base_off[idx] = vo;
             enc->vb_end[idx] = vo + len;
             enc->vb_bytes_mask |= 1u << idx;
+            enc->detail.cached_slots &= ~(1u << idx);
             enc->vb_stride[idx] = 0;
         }));
     objc::register_method(g_cls_render_enc, "setVertexTexture:atIndex:",
@@ -4216,7 +4218,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             gpu_pass::dispatch_begin(enc);
             vkCmdDispatchIndirect(enc->cmd_buf->cmd, ibuf->vk_buf.buffer, ioff);
             group_parts::others_locked(enc, pipe, [=](VkCommandBuffer cmd) { vkCmdDispatchIndirect(cmd, ibuf->vk_buf.buffer, ioff); });
-            gpu_pass::dispatch_end(enc, 0, 0);  // its size is in a buffer
+            gpu_pass::dispatch_end(enc, {0, 0, 0}, tg);  // its size is in a buffer
             if (enc->active_pso) {
                 cull_watch::note_dispatch(gbuf_log::fn_hash8(enc->active_pso->fn), enc->cmd_buf, enc->cs_args.buffers[16],
                                           0, 0, 0);

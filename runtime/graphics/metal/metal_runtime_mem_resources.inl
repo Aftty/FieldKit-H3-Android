@@ -1075,7 +1075,7 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
         VkMemoryPropertyFlags mem = host_access
                                         ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
                                         : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        if (storage <= 1 && wc == 0 && !g_uncached_buffers.load(std::memory_order_relaxed)) mem |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        if (storage <= 1 && wc == 0 && len < uncached_buffers_from()) mem |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         // From -newBufferWithBytesNoCopy: for a program that shares its own memory (sharedmem): ordinary memory to its CPU.
         sharedmem::Want* const share = sharedmem::t_want;
         const vk::MemoryPlacer share_placer{&sharedmem::place, &sharedmem::cancel, share, nullptr};
@@ -1102,6 +1102,11 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
         if (!create() && !retry_after_freeing("buffer", len, create)) {
             objc::release_object(buf);
             return nullptr;
+        }
+        if (storage <= 1 && wc == 0) {
+            const bool cached = (g_vk->memory_type_flags(buf->vk_buf.mem_type) & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+            g_stat_shared_bufs[cached].fetch_add(1, std::memory_order_relaxed);
+            g_stat_shared_buf_bytes[cached].fetch_add(len, std::memory_order_relaxed);
         }
         // Metal: "newBufferWithLength:options: ... contents initialized to zero". Games rely on it for
         // counters / light lists; a reused Vulkan allocation may hold stale data. Not over a heap resource made

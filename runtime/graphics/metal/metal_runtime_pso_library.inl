@@ -309,6 +309,28 @@ VkShaderModule fn_module_for_compile(MlrMTLFunction* fn, std::vector<VkShaderMod
     return m;
 }
 
+// The waves of a pipeline's fragment or compute stage: of the translator's 64 lanes (VkContext::wave64_stage_pnext), or, with
+// MACHLATOR_FREE_WAVES and a function that cannot tell, of what the driver finds best. Before the stage is given its module or
+// the module's name: both ways to the same pipeline have to say the same.
+std::atomic<uint64_t> g_stat_free_waves[2]{}, g_stat_kept_waves[2]{};  // functions in pipelines, fragment / compute
+constexpr uint8_t kLanesCounted = 0x80;  // in MlrMTLFunction::lanes
+void set_waves(VkPipelineShaderStageCreateInfo& stage, MlrMTLFunction* fn) {
+    stage.pNext = g_vk->wave64_stage_pnext(stage.stage);
+    if (!(g_vk->free_wave_stages() & stage.stage) || !fn) return;
+    uint8_t of = fn->lanes.load(std::memory_order_relaxed) & ~kLanesCounted;
+    if (of == lanes::kNotLooked) {
+        std::vector<uint32_t> words = fn->spirv;
+        of = !words.empty() || (fn->module_on_disk && fn_words_for_compile(fn, words)) ? lanes::lanes_of(words) : lanes::kBound;
+    }
+    if (!(fn->lanes.exchange(of | kLanesCounted, std::memory_order_relaxed) & kLanesCounted)) {
+        const bool compute = stage.stage == VK_SHADER_STAGE_COMPUTE_BIT;
+        (of == lanes::kFree ? g_stat_free_waves : g_stat_kept_waves)[compute].fetch_add(1, std::memory_order_relaxed);
+    }
+    if (of != lanes::kFree) return;
+    stage.pNext = nullptr;
+    stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT;
+}
+
 // Where the vertex (or post-tessellation vertex) function's outputs have to go for this fragment function
 // (varying_link.hpp). Not moved when one of the two is a stub or missing.
 VaryingLink fn_varying_link(const MlrMTLFunction* vs, const MlrMTLFunction* fs) {
@@ -974,7 +996,7 @@ VkPipeline compile_graphics_pipeline_for_rp(
             s.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
             s.module = fs_game;
             s.pName = "main";
-            s.pNext = g_vk->wave64_stage_pnext(VK_SHADER_STAGE_FRAGMENT_BIT);  // 64-lane waves (Adreno 6xx / 7xx)
+            set_waves(s, fs_fn);  // 64-lane waves (Adreno 6xx / 7xx)
             if (fs_by_id) fn_stage_by_identifier(fs_fn, s, fs_idci);
             if (null_fs) {
                 const std::vector<uint32_t> words = build_null_fs_spirv(null_vs_used ? nullptr : fs_fn, sig);
@@ -1542,7 +1564,11 @@ VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, u
     cpci.stage.pSpecializationInfo = &spec;
     // 64-lane waves on GPUs that could run 128 (Adreno 6xx / 7xx; vk_context.hpp kTranslatorWave). compute_variant
     // keeps the workgroup within maxComputeWorkgroupSubgroups * 64.
-    cpci.stage.pNext = g_vk->wave64_stage_pnext(VK_SHADER_STAGE_COMPUTE_BIT);
+    if (changed == VK_NULL_HANDLE) {
+        set_waves(cpci.stage, fn);
+    } else {
+        cpci.stage.pNext = g_vk->wave64_stage_pnext(VK_SHADER_STAGE_COMPUTE_BIT);
+    }
     const void* const stage_pnext = cpci.stage.pNext;
     if (by_id) fn_stage_by_identifier(fn, cpci.stage, idci);
     // A kernel translated with its linked ray tracing functions reads the set of top-level structures.

@@ -58,7 +58,7 @@ class PadRouter(
 
     /** Looks again at who takes the controller. */
     fun check() {
-        val now = asMouse(mode, gameReads())
+        val now = asMouse(mode, mode == PadMode.AUTO && gameReads())
         if (now == isMouse) return
         (if (isMouse) mouse else game).state(0, 0f, 0f, 0f, 0f, 0f, 0f)
         isMouse = now

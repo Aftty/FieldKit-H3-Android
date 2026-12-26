@@ -76,7 +76,7 @@ object HardwareKeys {
 }
 
 /** The keyboard: which keys the game was told are down. */
-class KeyboardLogic(private val out: KeyMouseSink) {
+class KeyboardLogic(private val out: KeyMouseSink, private val onEscape: () -> Unit = {}) {
     private val held = LinkedHashMap<Int, Int>()  // Mac key -> the character it typed
 
     /** A key went down, or Android repeats a held one. */
@@ -84,7 +84,8 @@ class KeyboardLogic(private val out: KeyMouseSink) {
         // Only what can stand in a text: Enter, Tab, Backspace and the rest have the Mac's own character, which is not Android's.
         val c = if (HardwareKeys.isModifier(macKey) || character < 0x20 || character == 0x7F) 0 else character
         val repeat = macKey in held
-        if (repeat && HardwareKeys.isModifier(macKey)) return
+        if (repeat && (HardwareKeys.isModifier(macKey) || macKey == MacKeys.ESCAPE)) return
+        if (macKey == MacKeys.ESCAPE) onEscape()
         held[macKey] = c
         out.key(macKey, true, c, repeat)
     }

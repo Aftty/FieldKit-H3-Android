@@ -170,10 +170,11 @@ class GpuFrames {
 public:
     static constexpr size_t kMaxRows = 512;
 
-    void add(std::vector<GpuBuffer>& frame, uint32_t screen_w, uint32_t screen_h, bool whole = true) {
-        if (frame.empty()) return;
-        if (!whole) return void(++r_.partial);
-        if (frame.back().end_ns <= frame.front().begin_ns) return void(++r_.flat);
+    // Whether the frame counts. Its units have their class then.
+    bool add(std::vector<GpuBuffer>& frame, uint32_t screen_w, uint32_t screen_h, bool whole = true) {
+        if (frame.empty()) return false;
+        if (!whole) return ++r_.partial, false;
+        if (frame.back().end_ns <= frame.front().begin_ns) return ++r_.flat, false;
         classify(frame, screen_w, screen_h);
         ++r_.frames;
         double first = frame.front().begin_ns, reached = first;
@@ -209,6 +210,7 @@ public:
             reached = std::max(at, b.end_ns);
         }
         r_.span_ns += reached - first;
+        return true;
     }
 
     void lost(GpuLoss why, uint64_t buffers = 1) { r_.lost[static_cast<size_t>(why)] += buffers; }

@@ -31,6 +31,9 @@
 #include "metal_runtime_empty_fragment.hpp"
 #include "metal_runtime_event_order.hpp"
 #include "metal_runtime_history_check.hpp"
+#include "metal_runtime_kernel_images.hpp"
+#include "metal_runtime_kernel_paths.hpp"
+#include "metal_runtime_lanes.hpp"
 #include "metal_runtime_light_check.hpp"
 #include "metal_runtime_output_encoding.hpp"
 #include "metal_runtime_pass_facts.hpp"
@@ -90,7 +93,7 @@
 #include "../../darwin/thread_policy.hpp"
 #include "../../objc/objc_runtime.hpp"
 #include "../../frameworks/frameworks_core.hpp"
-#include "../../frameworks/vsync_pacer.hpp"
+#include "../../frameworks/limiter_timer.hpp"
 #include "../../media/game_recorder.hpp"
 #include "../framegen/lsfg_host.hpp"
 #include "../fsr4lite/fsr4lite_host.hpp"
@@ -730,7 +733,8 @@ void get_frame_times(perf::Counts& game, perf::Counts& shown) {
 
 perf::SceneSizes::Top take_scene_size() { return frame_perf::g_scene.take(); }
 
-perf::GpuReport take_gpu_report() { return gpu_pass::take(); }
+perf::GpuReport take_gpu_report(perf::GpuDetail* detail) { return gpu_pass::take(detail); }
+perf::GpuOptions gpu_options() { return gpu_detail::options(); }
 
 void get_frame_perf_facts(FramePerfFacts& out) {
     constexpr auto r = std::memory_order_relaxed;
@@ -748,6 +752,10 @@ void get_frame_perf_facts(FramePerfFacts& out) {
     out.gpu_wait_ns = frame_perf::g_waits_ns[stage0::kPaceInFlight].load(r);
     out.late_start_ns = frame_perf::g_waits_ns[stage0::kPaceLowLatency].load(r);
     out.late_wakes = g_late_wakes.load(r);
+    out.standard_waits = g_standard_waits.load(r);
+    out.timer_waits = g_timer_waits.load(r);
+    out.fallback_waits = g_fallback_waits.load(r);
+    out.overshoot_ns = frame_perf::g_overshoot_ns.load(r);
     out.limit_changes = g_limit_changes.load(r);
     out.last_thermal_ns = g_last_thermal_ns.load(r);
     out.limit_ns = frame_perf::g_waits_ns[stage0::kPaceFpsLimit].load(r);
@@ -1261,6 +1269,9 @@ namespace {
 
 // Pipeline reflection (MTLArgument, MTLStructType, ...) from the functions' AIR: metal_runtime_reflection.inl
 #include "metal_runtime_reflection.inl"
+
+// What the measured dispatches and draws are made of (MACHLATOR_GPU_DETAIL): metal_runtime_diag_gpu_detail.inl
+#include "metal_runtime_diag_gpu_detail.inl"
 
 // MTLArgumentEncoder (argument buffers filled by the CPU): metal_runtime_arg_encoder.inl
 #include "metal_runtime_arg_encoder.inl"

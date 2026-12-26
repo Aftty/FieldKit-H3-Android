@@ -39,7 +39,8 @@ def exports(data: bytes) -> set[str]:
 # These literals check packaging only. Execution is confirmed by the runtime's FKH3 events.
 HITMAN_MARKERS = (b'dk.ioi.ios.hitman', b'FKH3 stage=profile status=ok id=hitman',
                   b'FKH3 stage=image status=mapped', b'FKH3 stage=metadata status=ok',
-                  b'MACHLATOR_SPARE_BARRIERS', b'gpu_samples', b'gpu_compute', b'gpu_barriers', b'gpu_joins')
+                  b'MACHLATOR_SPARE_BARRIERS', b'gpu_samples', b'gpu_compute', b'gpu_barriers', b'gpu_joins',
+                  b'MACHLATOR_H3_TIMERFD', b'slow_frame', b'memory_window', b'gpu_compute_detail', b'gpu_compute_binds')
 
 
 def check_load_alignment(data: bytes, name: str) -> None:

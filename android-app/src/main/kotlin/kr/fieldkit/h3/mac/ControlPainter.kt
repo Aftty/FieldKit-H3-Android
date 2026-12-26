@@ -159,13 +159,14 @@ class ControlPainter(private val context: Context) {
     private fun hairline(): Float = max((if (preview) 0.6f else 0.34f) * unit, 1.5f)
 
     /** Draws one control. [active]: ControlsEngine.active; [radius]: ControlsEngine.stickRadius for a stick. */
-    fun draw(canvas: Canvas, it: ControlsEngine.Item, active: Boolean, radius: Float) {
+    fun draw(canvas: Canvas, it: ControlsEngine.Item, active: Boolean, radius: Float, menuLabel: String? = null) {
         am = (it.el.alpha / 100f).let { a -> if (editing) max(a, 0.45f) else a }
         when {
             it.isTouchpad -> drawTouchpad(canvas, it)
             it.isDpad -> drawDpad(canvas, it)
             it.isStick -> drawStick(canvas, it, radius)
             it.isService -> drawService(canvas, it, active)
+            menuLabel != null -> drawLabel(canvas, it, menuLabel, "", drawBody(canvas, it, active), 0f)
             else -> drawButton(canvas, it, active)
         }
         am = 1f

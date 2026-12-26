@@ -35,6 +35,25 @@ std::atomic<uint64_t> wait_ms[4]{};  // -waitUntilSignaledValue by the game's ti
 std::atomic<bool> g_legacy_private_mapped{false};
 // MetalDebugOptions::uncached_buffers: the memory of Shared / Managed MTLBuffers (new_mtl_buffer).
 std::atomic<bool> g_uncached_buffers{false};
+// ... and MACHLATOR_SHARED_BUFFERS: the length from which they are: 0 = all (`uncached`), 1 MiB (`uncached_large`: the meshes and
+// not what the CPU reads back), UINT64_MAX = none. Uncached means that the GPU's reads need not ask the CPU's caches first; it
+// also means that the CPU reads them slowly.
+uint64_t uncached_buffers_from() {
+    static const uint64_t s_from = [] {
+        const char* e = std::getenv("MACHLATOR_SHARED_BUFFERS");
+        const uint64_t from = e && std::strcmp(e, "uncached") == 0         ? 0
+                              : e && std::strcmp(e, "uncached_large") == 0 ? 1ULL << 20
+                                                                           : UINT64_MAX;
+        if (from != UINT64_MAX) {
+            MLR_LOGI(kTag, "Shared / Managed buffers%s in uncached (write-combined) memory (MACHLATOR_SHARED_BUFFERS)",
+                     from ? " of 1 MiB and more" : "");
+        }
+        return from;
+    }();
+    return g_uncached_buffers.load(std::memory_order_relaxed) ? 0 : s_from;
+}
+// Shared / Managed buffers of the default cache mode made so far, [0] in uncached, [1] in cached memory.
+std::atomic<uint64_t> g_stat_shared_bufs[2]{}, g_stat_shared_buf_bytes[2]{};
 
 std::mutex g_trace_mtx;
 std::unordered_map<const void*, std::string> g_cb_trace;  // legacy_record_paths only (otherwise MlrMTLCommandBuffer::trace)

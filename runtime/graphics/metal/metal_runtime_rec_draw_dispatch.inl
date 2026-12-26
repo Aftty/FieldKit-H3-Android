@@ -71,7 +71,27 @@ void count_vertex_source(MlrMTLRenderCommandEncoder* enc, uint64_t verts) {
         enc->vsrc_verts_pulled += verts;
     }
 }
+// MACHLATOR_GPU_DETAIL: whether the CPU's caches hold the memory a draw's vertices and indices come from as well.
+void detail_draw(MlrMTLRenderCommandEncoder* enc, uint64_t verts, const MlrMTLBuffer* indices) {
+    if (__builtin_expect(!gpu_detail::on(), 1) || !enc->cmd_buf || !enc->cmd_buf->gpu_marks || !enc->active_pso) return;
+    ++enc->detail.draws;
+    enc->detail.verts += verts;
+    if (indices) enc->detail.indexed_verts += verts;
+    if (indices && in_cached_memory(indices)) {
+        enc->detail.cached_index_verts += verts;
+        if (indices->vk_buf.size >= perf::DetailDraws::kLarge) enc->detail.large_index_verts += verts;
+    }
+    if (!enc->active_pso->vertex_input) {
+        enc->detail.pulled_verts += verts;
+        return;
+    }
+    uint32_t used = 0;
+    for (const auto& b : enc->active_pso->vertex_input->bindings) used |= b.binding < 32 ? 1u << b.binding : 0u;
+    if (enc->detail.cached_slots & used) enc->detail.cached_verts += verts;
+    if (enc->detail.large_slots & used) enc->detail.large_verts += verts;
+}
 void flush_vertex_source(MlrMTLRenderCommandEncoder* enc) {
+    if (__builtin_expect(enc->detail.draws != 0, 0)) gpu_detail::add_draws(enc);
     if (enc->vsrc_draws_vin) {
         g_stat_draws_vin.fetch_add(enc->vsrc_draws_vin, std::memory_order_relaxed);
         g_stat_verts_vin.fetch_add(enc->vsrc_verts_vin, std::memory_order_relaxed);
@@ -379,6 +399,7 @@ void enc_draw_primitives_impl(
     gbuf_log::note_draw(enc, 0, nullptr, vstart, 0, vcount, std::max<uint64_t>(1, inst_count), 0, base_inst);
     skin_stats::count_draw(enc, vcount * std::max<uint64_t>(1, inst_count));
     count_vertex_source(enc, vcount * std::max<uint64_t>(1, inst_count));
+    detail_draw(enc, vcount * std::max<uint64_t>(1, inst_count), nullptr);
     lrz_stats::count_draw(enc);
     if (enc->is_swapchain_pass) {
         g_swap_draw_count.fetch_add(1, std::memory_order_relaxed);
@@ -679,6 +700,7 @@ void enc_draw_indexed_impl(
     skin_stats::count_draw(enc, idx_count * std::max<uint64_t>(1, inst_count));
     geo_stats::count_indexed(enc, idx_buf, idx_off, idx_count, inst_count);
     count_vertex_source(enc, idx_count * std::max<uint64_t>(1, inst_count));
+    detail_draw(enc, idx_count * std::max<uint64_t>(1, inst_count), idx_buf);
     lrz_stats::count_draw(enc);
     if (enc->is_swapchain_pass) {
         g_swap_draw_count.fetch_add(1, std::memory_order_relaxed);
@@ -2053,7 +2075,7 @@ void cenc_dispatch(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, 
     gpu_pass::dispatch_begin(enc);
     vkCmdDispatch(enc->cmd_buf->cmd, gx, gy, gz);
     group_parts::others_locked(enc, pipe, [=](VkCommandBuffer cmd) { vkCmdDispatch(cmd, gx, gy, gz); });
-    gpu_pass::dispatch_end(enc, gx * tg.width, uint64_t{gy} * tg.height * gz * tg.depth);
+    gpu_pass::dispatch_end(enc, {gx, gy, gz}, tg);
     if (enc->active_pso) {
         cull_watch::note_dispatch(gbuf_log::fn_hash8(enc->active_pso->fn), enc->cmd_buf, enc->cs_args.buffers[16], gx, gy, gz);
     }
@@ -2144,7 +2166,7 @@ void cenc_dispatch_threads(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize 
     gpu_pass::dispatch_begin(enc);
     vkCmdDispatch(enc->cmd_buf->cmd, gx, gy, gz);
     group_parts::others_locked(enc, pipe, [=](VkCommandBuffer cmd) { vkCmdDispatch(cmd, gx, gy, gz); });
-    gpu_pass::dispatch_end(enc, gx * tg.width, uint64_t{gy} * tg.height * gz * tg.depth);
+    gpu_pass::dispatch_end(enc, {gx, gy, gz}, tg);
     if (enc->active_pso) {
         cull_watch::note_dispatch(gbuf_log::fn_hash8(enc->active_pso->fn), enc->cmd_buf, enc->cs_args.buffers[16], gx, gy, gz);
     }

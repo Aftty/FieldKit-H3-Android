@@ -18,6 +18,7 @@ class FieldPadTestActivity : Activity() {
             val active = pad.engine.items.filter { it.pressed || it.latched }.joinToString("  ") { it.el.shownLabel }
             val info = when {
                 pad.engine.items.any { it.el.isEscapeButton && it.engaged } -> str(R.string.fk_esc_game_menu_save_load)
+                pad.engine.escapeMenu -> pad.engine.menuKeys().ifEmpty { str(R.string.fk_esc_navigation) }
                 pad.engine.directTouch -> str(R.string.fk_direct_touch_tap_drag_or_scroll)
                 pad.engine.isKbm -> active.ifBlank { str(R.string.fk_keyboard_and_mouse) }
                 else -> latest

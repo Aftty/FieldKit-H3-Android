@@ -32,8 +32,22 @@ object SessionSummary {
                 }
             }
         }
-        val text = (perf.summary(applied == GpuTrial.TIMING) + other.values).joinToString("\n\n")
+        val text = (perf.summary(applied?.diagnostic == true) + other.values).joinToString("\n\n")
         return Report(text.ifEmpty { str(R.string.fk_no_performance_samples_yet) }, perf.copy(), applied?.description())
+    }
+
+    // Most lines are unrelated to the shareable report. Check raw bytes first
+    // so large sessions do not allocate a String for every driver log message.
+    private val marker = "FKH3 stage=".encodeToByteArray()
+    private fun reportLine(line: ByteArray, size: Int): String? {
+        if (size !in marker.size..maxLine) return null
+        for (start in 0..size - marker.size) {
+            if (line[start] != marker[0]) continue
+            var i = 1
+            while (i < marker.size && line[start+i] == marker[i]) i++
+            if (i == marker.size) return line.decodeToString(start, size)
+        }
+        return null
     }
 
     // Native logs can exceed several MiB between samples. Stream a snapshot on the worker thread,
@@ -50,13 +64,13 @@ object SessionSummary {
             for (i in 0 until count) {
                 val byte = buffer[i]
                 if (byte == 10.toByte()) {
-                    if (used in 1..maxLine) yield(line.decodeToString(0, used))
+                    reportLine(line, used)?.let { yield(it) }
                     used = 0
                 } else if (used < maxLine) line[used++] = byte
                 else used = maxLine + 1
             }
         }
-        if (used in 1..maxLine) yield(line.decodeToString(0, used))
+        reportLine(line, used)?.let { yield(it) }
     }
 
     fun read(file: File) = runCatching {

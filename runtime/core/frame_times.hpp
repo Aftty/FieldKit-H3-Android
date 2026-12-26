@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 namespace machlator::perf {
@@ -31,7 +32,18 @@ constexpr double step_ms(uint32_t step) {
     return 100.0 + (step - kFineSteps + 0.5) * 10.0;
 }
 
+// Runtime waits completed between two real game commits. Different threads can
+// overlap. These totals cannot be subtracted from wall time to infer CPU cost.
+struct WaitTotals {
+    uint64_t gpu = 0, limit = 0, acquire = 0, overshoot = 0;
+};
+struct SlowFrame {
+    int64_t ns = 0, cpu_ns = -1;
+    WaitTotals waits;
+};
+
 struct Counts {
+    SlowFrame slow;  // longest >=50 ms since the last game read, not cumulative
     std::array<uint32_t, kSteps> n{};
     uint64_t frames = 0, gaps = 0, sum_ns = 0;
 
@@ -69,6 +81,43 @@ public:
 private:
     std::array<std::atomic<uint32_t>, kSteps> n_{};
     std::atomic<uint64_t> frames_{0}, gaps_{0}, sum_ns_{0};
+};
+
+// One serialized writer and a single report reader. Only a slow commit needs
+// the lock, so the record and its histogram bin stay in the same window.
+class GameIntervals {
+public:
+    void commit(int64_t now, int64_t cpu_ns, WaitTotals waits) {
+        if (last_ > 0 && now >= last_) {
+            const int64_t ns = now - last_;
+            if (ns >= 50'000'000 && ns < kGapNs) {
+                std::lock_guard lock(mutex_);
+                if (ns > worst_.ns) {
+                    worst_ = {ns, cpu_ns, {waits.gpu - previous_.gpu, waits.limit - previous_.limit,
+                                           waits.acquire - previous_.acquire, waits.overshoot - previous_.overshoot}};
+                }
+                times_.add(ns);
+            } else {
+                times_.add(ns);
+            }
+        }
+        last_ = now;
+        previous_ = waits;
+    }
+
+    void read(Counts& out) {
+        std::lock_guard lock(mutex_);
+        times_.read(out);
+        out.slow = worst_;
+        worst_ = {};
+    }
+
+private:
+    Histogram times_;
+    int64_t last_ = 0;
+    WaitTotals previous_;
+    std::mutex mutex_;
+    SlowFrame worst_;
 };
 
 struct Summary {
@@ -218,6 +267,7 @@ struct Facts {
     // Waits of the game's threads that the runtime caused.
     uint64_t gpu_wait_ns = 0, late_start_ns = 0, limit_ns = 0, image_wait_ns = 0;
     uint64_t late_wakes = 0, limit_changes = 0;  // limiter wakes at least 1 ms late / user cap changes
+    uint64_t standard_waits = 0, timer_waits = 0, fallback_waits = 0, overshoot_ns = 0;
     int64_t last_thermal_ns = 0;  // last drawable paced with an active thermal cap
     uint64_t queue_lock_waits = 0, queue_lock_ns = 0;
     uint64_t wait_completed = 0, wait_completed_ns = 0;  // -waitUntilCompleted of the game

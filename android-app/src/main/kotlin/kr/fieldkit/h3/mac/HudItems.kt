@@ -73,6 +73,38 @@ enum class HudGroup(vararg val runs: HudRun) {
     }
 }
 
+/** Last rendered values for the 4 Hz HUD. No history or per-FPS string table. */
+internal class HudFrameText {
+    private var lastFps = Long.MIN_VALUE
+    private var lastSuffix: String? = null
+    private var fpsText = ""
+    private var lastTenths = Long.MIN_VALUE
+    private var msText = ""
+
+    // Non-null suffix identifies a FieldKit run, including a fixed-size drawable ("").
+    fun fps(fps10: Long, suffix: String?): String {
+        if (fps10 != lastFps || suffix != lastSuffix) {
+            lastFps = fps10
+            lastSuffix = suffix
+            val rate = "${fps10 / 10}.${fps10 % 10} fps"
+            fpsText = if (suffix == null) rate else "Render $rate$suffix"
+        }
+        return fpsText
+    }
+
+    fun frameTime(fps10: Long, pattern: String, missing: String): String {
+        if (fps10 <= 0) return missing
+        if (pattern != "%.1f ms") return String.format(java.util.Locale.US, pattern, 10_000.0 / fps10)
+        // 10,000 / fps10 ms, rounded half up to tenths like the localized formatter.
+        val tenths = (100_000L + fps10 / 2) / fps10
+        if (tenths != lastTenths) {
+            lastTenths = tenths
+            msText = "${tenths / 10}.${tenths % 10} ms"
+        }
+        return msText
+    }
+}
+
 /** Group membership is stable while the numbers change. UI thread only. */
 internal class HudRows(private val visible: (HudItem) -> Boolean) {
     private val rows = java.util.EnumMap<HudGroup, List<Pair<HudLabel, List<HudItem>>>>(HudGroup::class.java)

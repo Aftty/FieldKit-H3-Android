@@ -44,11 +44,14 @@ ull mib(uint64_t bytes) { return static_cast<ull>(bytes >> 20); }
 
 // The process as the kernel counts it, and what the whole phone has left. KiB in the files, bytes here.
 struct ProcessMemory {
+    bool has_swap = false;
     uint64_t rss = 0, anon = 0, file = 0, shmem = 0, swap = 0, peak = 0, available = 0, total = 0;
 };
 void read_fields(const char* path, std::initializer_list<std::pair<const char*, uint64_t*>> fields) {
     FILE* f = std::fopen(path, "re");
     if (!f) return;
+    char buffer[4096];
+    std::setvbuf(f, buffer, _IOFBF, sizeof(buffer));
     char line[256];
     while (std::fgets(line, sizeof(line), f)) {
         for (const auto& [name, out] : fields) {
@@ -63,8 +66,11 @@ void read_fields(const char* path, std::initializer_list<std::pair<const char*, 
 }
 ProcessMemory process_memory() {
     ProcessMemory m;
+    m.swap = UINT64_MAX;
     read_fields("/proc/self/status", {{"VmRSS", &m.rss}, {"RssAnon", &m.anon}, {"RssFile", &m.file}, {"RssShmem", &m.shmem},
                                       {"VmSwap", &m.swap}, {"VmHWM", &m.peak}});
+    m.has_swap = m.swap != UINT64_MAX;
+    if (!m.has_swap) m.swap = 0;
     m.available = UINT64_MAX;
     read_fields("/proc/meminfo", {{"MemAvailable", &m.available}, {"MemTotal", &m.total}});
     if (m.available > m.total) m.available = m.total = 0;  // incomplete /proc sample
@@ -120,6 +126,8 @@ private:
     static bool scan(const char* path, const char* fmt, T* out) {
         FILE* f = std::fopen(path, "re");
         if (!f) return false;
+        char buffer[256];  // avoid a separate stdio buffer allocation for each task
+        std::setvbuf(f, buffer, _IOFBF, sizeof(buffer));
         const int n = std::fscanf(f, fmt, out);
         std::fclose(f);
         return n == 1;
@@ -165,13 +173,19 @@ public:
                 shader_fallbacks();
                 next_shaders_ = secs_ + 5.0;
             }
-            if (secs_ >= next_relief_) {
-                watch_memory();
-                next_relief_ = secs_ + 1.0;
-            }
-            if (secs_ >= next_memory_) {
-                memory();
-                next_memory_ = secs_ + 5.0;
+            if (secs_ >= next_relief_ || secs_ >= next_memory_) {
+                // The 1 s pressure check and 5 s report often fall on the same tick.
+                gfx::metal::MetalMemoryFacts g;
+                gfx::metal::get_metal_memory_facts(g);
+                const ProcessMemory p = process_memory();
+                if (secs_ >= next_relief_) {
+                    watch_memory(p, g);
+                    next_relief_ = secs_ + 1.0;
+                }
+                if (secs_ >= next_memory_) {
+                    memory(p, g);
+                    next_memory_ = secs_ + 5.0;
+                }
             }
         }
     }
@@ -386,6 +400,7 @@ private:
         relief_check_ = secs_ + 3.0;
         gfx::metal::on_memory_trim(a.trim_level);
         ++evictions_;
+        if (perf_last_) ++perf_memory_.trims;
     }
 
     // --- Where the frames' time goes ---
@@ -422,13 +437,18 @@ private:
         auto now = std::make_unique<PerfSample>(perf_sample());
         PerfExtra x;
         x.top_thread = busiest_.look(x.top_thread_pct);
+        x.memory = std::exchange(perf_memory_, WindowMemory{});
         x.scene = gfx::metal::take_scene_size();
-        x.gpu = gfx::metal::take_gpu_report();
+        perf::GpuDetail detail;
+        x.gpu = gfx::metal::take_gpu_report(&detail);
         char span[16];
         std::snprintf(span, sizeof(span), "%.0fs", perf_secs_);
         say(performance_lines(span, *perf_last_, *now, x, true));
         say(gpu_pass_lines(span, x.gpu));
         say(gpu_sample_lines(span, x.gpu));
+        say(gpu_detail_lines(span, detail, x.gpu));
+        say(gpu_compute_lines(span, detail, x.gpu));
+        say(gpu_option_lines(span, gfx::metal::gpu_options()));
         graphics();
         pass_requested_ = false;
         for (LongSpan& l : long_) {
@@ -482,10 +502,8 @@ private:
 
     // The highest and the lowest point between two lines, looked at once a second: a level load can take a gigabyte for a few
     // seconds, and the line of the minute would not show it.
-    void watch_memory() {
-        gfx::metal::MetalMemoryFacts g;
-        gfx::metal::get_metal_memory_facts(g);
-        const ProcessMemory p = process_memory();
+    void watch_memory(const ProcessMemory& p, const gfx::metal::MetalMemoryFacts& g) {
+        if (perf_last_) perf_memory_.add(p.total, p.available, p.rss, p.swap, p.has_swap);
         const trace::MemoryBounds held = trace::memory_bounds(p.rss, p.swap, g.device, g.cpu_visible);
         window_.gpu = std::max(window_.gpu, g.device);
         window_.images = std::max(window_.images, g.images);
@@ -564,10 +582,7 @@ private:
     }
 
     // --- Memory ---
-    void memory() {
-        const ProcessMemory p = process_memory();
-        gfx::metal::MetalMemoryFacts g;
-        gfx::metal::get_metal_memory_facts(g);
+    void memory(const ProcessMemory& p, const gfx::metal::MetalMemoryFacts& g) {
         const trace::MemoryBounds held = trace::memory_bounds(p.rss, p.swap, g.device, g.cpu_visible);
         const int phase = boot::g_phase.load(std::memory_order_acquire);
         const char* why = memory_wanted_;
@@ -659,6 +674,7 @@ private:
     };
     LongSpan long_[2] = {{"10min", 600}, {"30min", 1800}};
     BusiestThread busiest_;
+    WindowMemory perf_memory_;
 
     struct Highest {
         uint64_t gpu = 0, images = 0, buffers = 0, unused = 0, rss = 0, swap = 0, held = 0, available_low = UINT64_MAX;

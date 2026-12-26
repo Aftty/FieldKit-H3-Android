@@ -6,14 +6,17 @@
 //
 // Text only, no other part of the runtime: tests/test_hitman runs it on a PC. startup_watch.cpp takes the readings.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "../core/frame_times.hpp"
+#include "../core/gpu_detail.hpp"
 #include "../core/gpu_units.hpp"
 #include "../core/startup_trace.hpp"
 
@@ -25,11 +28,28 @@ struct PerfSample {
     uint64_t process_cpu_ns = 0;  // CPU time of the whole process, 0 = not known
 };
 
+// Samples come from the existing once-a-second pressure monitor. A low
+// reading and a slow commit in the same window need not be simultaneous.
+struct WindowMemory {
+    uint64_t samples = 0, available_min = UINT64_MAX, rss_max = 0, swap_max = 0, trims = 0;
+    bool has_swap = false;
+    void add(uint64_t total, uint64_t available, uint64_t rss, uint64_t swap, bool swap_read) {
+        ++samples;
+        if (total && available <= total) available_min = std::min(available_min, available);
+        rss_max = std::max(rss_max, rss);
+        if (swap_read) {
+            swap_max = std::max(swap_max, swap);
+            has_swap = true;
+        }
+    }
+};
+
 // What a window has besides the two readings.
 struct PerfExtra {
     std::string top_thread;      // the busiest thread, "" = not known (a word: trace::token)
     double top_thread_pct = -1;  // its share of one core
     perf::SceneSizes::Top scene;
+    WindowMemory memory;
     perf::GpuReport gpu;  // measured frames of the window (MACHLATOR_GPU_PASS_CHECK)
 };
 
@@ -210,6 +230,207 @@ inline std::vector<std::string> gpu_sample_lines(const char* span, const perf::G
     return out;
 }
 
+// What the dispatches of the measured frames are and where the vertices of their draws lie (MACHLATOR_GPU_DETAIL): a line of all of
+// it, one for each of the `top` kinds with the most work, behind it the images they name. `g`: of the same frames. The time of a
+// kind is that of its own dispatches (split), whatever other group size the same kernel has beside it.
+inline std::vector<std::string> gpu_detail_lines(const char* span, const perf::GpuDetail& d, const perf::GpuReport& g, size_t top = 10) {
+    std::vector<std::string> out;
+    if (!d.on || g.state != perf::GpuReport::State::kOn || d.frames == 0) return out;
+    const auto per = [&d](uint64_t v) { return static_cast<double>(v) / static_cast<double>(d.frames); };
+    {
+        PerfLine l("gpu_compute_detail");
+        l.word("span", span).count("frames", d.frames).word("timing", d.split ? "split" : "shared");
+        l.num("dispatches", per(d.dispatches), 2).count("kinds", d.rows.size()).count("left_out", d.left_out);
+        out.push_back(l.text());
+    }
+    const auto box = [](const uint32_t (&v)[3]) {
+        return std::to_string(v[0]) + "x" + std::to_string(v[1]) + "x" + std::to_string(v[2]);
+    };
+    for (size_t i = 0; i < std::min(top, d.rows.size()); ++i) {
+        const perf::GpuDetail::Row& r = d.rows[i];
+        const perf::DetailDispatch& k = r.last;
+        char id[16];
+        std::snprintf(id, sizeof(id), "%012llx", static_cast<unsigned long long>(k.id));
+        PerfLine l("gpu_compute_detail");
+        l.word("span", span).word("top", std::to_string(i + 1)).word("id", id).num("times", per(r.n), 2);
+        l.num("ms", d.split && r.timed ? r.ns / 1e6 / static_cast<double>(d.frames) : -1, 2).word("group", box(k.group));
+        l.word("threads", k.threads[0] ? box(k.threads) : std::string("indirect")).num("same", per(r.same), 2);
+        l.word("waves", k.free_waves ? "driver" : "fixed").count("images", k.images.size()).word("tables", k.in_table ? "1" : "0");
+        out.push_back(l.text());
+        std::vector<std::string> lists;
+        for (const perf::DetailImage& m : k.images) {
+            static constexpr const char* kAccess[] = {"r", "w", "rw", "bound"};
+            static constexpr const char* kPacked[] = {"unknown", "plain", "compressed"};
+            std::string item = std::string(kAccess[m.access]) + "/" + std::to_string(m.w) + "x" + std::to_string(m.h) + "/" +
+                               trace::token(m.format, 24, true) + "/m" + std::to_string(m.mip) + "+" + std::to_string(m.mips) + "/l" + std::to_string(m.layer) + "+" +
+                               std::to_string(m.layers) + "/" +
+                               (m.storage ? "s" : "") + (m.target ? "t" : "") + (!m.storage && !m.target ? "none" : "") + "/" +
+                               kPacked[m.packed];
+            if (lists.empty() || lists.back().size() + 1 + item.size() > 150) {
+                if (lists.size() == 3) break;  // `images` says how many there are
+                lists.emplace_back(std::move(item));
+            } else {
+                lists.back() += "," + item;
+            }
+        }
+        for (size_t p = 0; p < lists.size(); ++p) {
+            PerfLine m("gpu_compute_images");
+            m.word("span", span).word("id", id).word("part", std::to_string(p + 1) + "/" + std::to_string(lists.size()));
+            out.push_back(m.word("list", lists[p]).text());
+        }
+    }
+    {
+        PerfLine l("gpu_memory_access");
+        l.word("span", span);
+        const auto both = [](const uint64_t (&v)[2]) { return v[0] + v[1]; };
+        const auto kverts = [&per](uint64_t v) { return per(v) / 1000.0; };
+        l.num("draws", per(both(d.draws))).num("kverts", kverts(both(d.verts))).num("cached_kverts", kverts(both(d.cached_verts)));
+        l.num("cached_index_kverts", kverts(both(d.cached_index_verts))).num("pulled_kverts", kverts(both(d.pulled_verts)));
+        l.num("depth_kverts", kverts(d.verts[1])).num("depth_cached_kverts", kverts(d.cached_verts[1]));
+        out.push_back(l.text());
+    }
+    return out;
+}
+
+// ... and what those lines cannot say, in lines of their own behind them: the kinds by time, then up to `sizeless` of the indirect
+// ones that have no time, which are not left out for want of a size, then the largest (gpu_compute_row); how far the textures of each are known (gpu_compute_binds); who wrote what it
+// reads, earlier in the frame (gpu_compute_sources); how many vertices come from large buffers (gpu_memory_large).
+inline std::vector<std::string> gpu_compute_lines(const char* span, const perf::GpuDetail& d, const perf::GpuReport& g, size_t by_time = 8,
+                                                  size_t sizeless = 4, size_t most = 16) {
+    std::vector<std::string> out;
+    if (!d.on || g.state != perf::GpuReport::State::kOn || d.frames == 0) return out;
+    const auto per = [&d](uint64_t v) { return static_cast<double>(v) / static_cast<double>(d.frames); };
+    const auto name = [](uint64_t id) {
+        char b[16];
+        std::snprintf(b, sizeof(b), "%012llx", static_cast<unsigned long long>(id));
+        return std::string(b);
+    };
+    const auto box = [](const uint32_t (&v)[3]) {
+        return std::to_string(v[0]) + "x" + std::to_string(v[1]) + "x" + std::to_string(v[2]);
+    };
+    using Row = perf::GpuDetail::Row;
+    std::vector<const Row*> rows = d.by_time();
+    double all_ns = 0;
+    for (const Row* r : rows) all_ns += r->ns;
+    if (rows.size() > by_time) rows.resize(by_time);
+    const auto fill = [&rows](const std::vector<const Row*>& from, size_t to) {
+        for (const Row* r : from) {
+            if (rows.size() < to && std::find(rows.begin(), rows.end(), r) == rows.end()) rows.push_back(r);
+        }
+    };
+    std::vector<const Row*> unsized, all;
+    for (const Row& r : d.rows) {
+        all.push_back(&r);
+        if (r.indirect()) unsized.push_back(&r);
+    }
+    std::stable_sort(unsized.begin(), unsized.end(), [](const Row* x, const Row* y) { return x->n > y->n; });
+    fill(unsized, std::min(rows.size() + sizeless, most));
+    fill(all, most);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const Row& r = *rows[i];
+        const perf::DetailDispatch& k = r.last;
+        const std::string row = std::to_string(i + 1), id = name(k.id);
+        {
+            PerfLine l("gpu_compute_row");
+            l.word("span", span).word("row", row).count("work", static_cast<uint64_t>(&r - d.rows.data()) + 1).word("id", id);
+            l.count("variants", static_cast<uint64_t>(std::count_if(d.rows.begin(), d.rows.end(), [&k](const Row& o) { return o.last.id == k.id; })));
+            l.word("group", box(k.group)).word("threads", r.indirect() ? std::string("indirect") : box(k.threads)).num("times", per(r.n), 2);
+            l.num("timed", per(r.timed), 2).num("ms", r.timed ? r.ns / 1e6 / static_cast<double>(d.frames) : -1, 2);
+            l.num("pct", r.timed && all_ns > 0 ? 100.0 * r.ns / all_ns : -1);
+            out.push_back(l.text());
+        }
+        {
+            const perf::DetailLooked& s = k.looked;
+            PerfLine l("gpu_compute_binds");
+            l.word("span", span).word("row", row).word("id", id).word("air", s.decoded ? "decoded" : "missing").count("images", k.images.size());
+            l.count("direct", s.direct).count("table", s.table).count("empty", s.empty).count("gone", s.gone).count("unread", s.unread).count("open", s.open);
+            l.num("listed", per(r.listed), 2);
+            if (r.lists < perf::GpuDetail::kMaxLists) l.count("lists", r.lists);
+            else l.word("lists", std::to_string(perf::GpuDetail::kMaxLists) + "+");
+            l.word("writes", !s.decoded ? "unsupported" : s.writes ? "1" : "0").num("compared", per(r.compared), 2);
+            l.num("repeats", r.compared ? per(r.repeats) : -1, 2);
+            out.push_back(l.text());
+        }
+        // Images alike in all that is said here are one item, with their number behind it.
+        std::vector<std::pair<std::string, size_t>> items;
+        for (size_t m = 0; m < k.images.size(); ++m) {
+            static constexpr const char* kAccess[] = {"r", "w", "rw", "bound"};
+            const perf::DetailImage& im = k.images[m];
+            const perf::DetailPeer from = m < r.peers.size() ? r.peers[m] : perf::DetailPeer{};
+            const std::string by = !im.reads()                                   ? "output"
+                                   : from.kind == perf::DetailPeer::kKernel ? "cs_" + name(from.id)
+                                   : from.kind == perf::DetailPeer::kPass   ? perf::kGpuClassNames[static_cast<size_t>(from.cls)]
+                                                                            : "unseen";
+            const std::string item = std::string(kAccess[im.access]) + "/" + std::to_string(im.w) + "x" + std::to_string(im.h) + "/" +
+                                     trace::token(im.format, 24, true) + "/" + by;
+            const auto same = std::find_if(items.begin(), items.end(), [&item](const auto& o) { return o.first == item; });
+            if (same != items.end()) ++same->second;
+            else items.emplace_back(item, 1);
+        }
+        std::vector<std::string> lists;
+        size_t said = 0;
+        for (const auto& [text, n] : items) {
+            const std::string item = n > 1 ? text + "*" + std::to_string(n) : text;
+            if (lists.empty() || lists.back().size() + 1 + item.size() > 140) {
+                if (lists.size() == 3) break;
+                lists.push_back(item);
+            } else {
+                lists.back() += "," + item;
+            }
+            said += n;
+        }
+        for (size_t p = 0; p < lists.size(); ++p) {
+            PerfLine l("gpu_compute_sources");
+            l.word("span", span).word("row", row).word("id", id).word("part", std::to_string(p + 1) + "/" + std::to_string(lists.size()));
+            out.push_back(l.word("listed", std::to_string(said) + "/" + std::to_string(k.images.size())).word("list", lists[p]).text());
+        }
+    }
+    {
+        // Of all vertices and indices drawn directly, those that MACHLATOR_SHARED_BUFFERS=uncached_large would move.
+        const auto kverts = [&per](uint64_t v) { return per(v) / 1000.0; };
+        const auto both = [](const uint64_t (&v)[2]) { return v[0] + v[1]; };
+        const auto pct = [](uint64_t part, uint64_t whole) { return whole ? 100.0 * static_cast<double>(part) / static_cast<double>(whole) : -1.0; };
+        PerfLine l("gpu_memory_large");
+        l.word("span", span).word("min_mib", "1").num("large_kverts", kverts(both(d.large_verts))).num("large_pct", pct(both(d.large_verts), both(d.verts)));
+        l.num("depth_large_kverts", kverts(d.large_verts[1])).num("depth_large_pct", pct(d.large_verts[1], d.verts[1]));
+        l.num("indexed_kverts", kverts(both(d.indexed_verts))).num("large_index_kverts", kverts(both(d.large_index_verts)));
+        l.num("large_index_pct", pct(both(d.large_index_verts), both(d.indexed_verts)));
+        out.push_back(l.text());
+    }
+    return out;
+}
+
+// What the options of the GPU work came to. Nothing while none of them is set.
+inline std::vector<std::string> gpu_option_lines(const char* span, const perf::GpuOptions& o) {
+    std::vector<std::string> out;
+    if (!o.asked) return out;
+    const auto mib = [](uint64_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); };
+    PerfLine w("gpu_waves");
+    w.word("span", span).word("state", o.waves);
+    w.count("free_fragment", o.free_functions[0]).count("kept_fragment", o.kept_functions[0]);
+    w.count("free_compute", o.free_functions[1]).count("kept_compute", o.kept_functions[1]);
+    out.push_back(w.text());
+    PerfLine m("gpu_memory_options");
+    m.word("span", span).word("mip_storage", o.mip_storage).count("mip_plain", o.mip_images[0]).num("mip_plain_mib", mib(o.mip_bytes[0]));
+    m.count("mip_left", o.mip_images[1]).num("mip_left_mib", mib(o.mip_bytes[1])).word("shared_buffers", o.shared_buffers);
+    m.count("shared_cached", o.shared_n[1]).num("shared_cached_mib", mib(o.shared_bytes[1]));
+    m.count("shared_uncached", o.shared_n[0]).num("shared_uncached_mib", mib(o.shared_bytes[0]));
+    if (m.text().size() <= trace::kMaxText) {
+        out.push_back(m.text());
+        return out;
+    }
+    // After hours the counts can be too long for one line, whose last number would be cut to another one: two lines, the same words.
+    PerfLine first("gpu_memory_options"), second("gpu_memory_options");
+    first.word("span", span).word("part", "1/2").word("mip_storage", o.mip_storage).count("mip_plain", o.mip_images[0]);
+    first.num("mip_plain_mib", mib(o.mip_bytes[0])).count("mip_left", o.mip_images[1]).num("mip_left_mib", mib(o.mip_bytes[1]));
+    second.word("span", span).word("part", "2/2").word("shared_buffers", o.shared_buffers).count("shared_cached", o.shared_n[1]);
+    second.num("shared_cached_mib", mib(o.shared_bytes[1])).count("shared_uncached", o.shared_n[0]);
+    second.num("shared_uncached_mib", mib(o.shared_bytes[0]));
+    out.push_back(first.text());
+    out.push_back(second.text());
+    return out;
+}
+
 // The lines of the window from `a` to `b`, none when the game showed no frame in it (a pause, the app in the background).
 // `all` false: only what is worth comparing over ten minutes or half an hour.
 inline std::vector<std::string> performance_lines(const char* span, const PerfSample& a, const PerfSample& b, const PerfExtra& x,
@@ -383,6 +604,31 @@ inline std::vector<std::string> performance_lines(const char* span, const PerfSa
         l.count("wake1", q.late_wakes - p.late_wakes).count("capped", capped).count("changed", changed);
         l.count("generated", (q.generated_by_game - p.generated_by_game) + (q.generated_by_runtime - p.generated_by_runtime));
         out.push_back(l.text());
+
+        const auto timer = q.timer_waits - p.timer_waits, fallback = q.fallback_waits - p.fallback_waits;
+        const auto sleeps = q.standard_waits - p.standard_waits + timer + fallback;
+        PerfLine wait("limiter");
+        wait.word("span", span).count("sleeps", sleeps).count("timerfd", timer).count("fallback", fallback);
+        wait.num("late_ms", sleeps ? ms(p.overshoot_ns, q.overshoot_ns) / static_cast<double>(sleeps) : -1, 2);
+        out.push_back(wait.text());
+
+        const auto& slow = b.game.slow;
+        if (slow.ns > 0) {
+            PerfLine line("slow_frame");
+            line.word("span", span).num("wall_ms", slow.ns / 1e6, 2).num("cpu_ms", slow.cpu_ns / 1e6, 2);
+            line.num("limit_ms", slow.waits.limit / 1e6, 2).num("late_ms", slow.waits.overshoot / 1e6, 2);
+            line.num("gpu_wait_ms", slow.waits.gpu / 1e6, 2).num("image_wait_ms", slow.waits.acquire / 1e6, 2);
+            out.push_back(line.text());
+        }
+        const auto& m = x.memory;
+        if (m.samples) {
+            PerfLine line("memory_window");
+            line.word("span", span).count("samples", m.samples);
+            line.num("available_min", m.available_min == UINT64_MAX ? -1.0 : static_cast<double>(m.available_min >> 20), 0);
+            line.num("rss_max", m.rss_max ? static_cast<double>(m.rss_max >> 20) : -1.0, 0);
+            line.num("swap_max", m.has_swap ? static_cast<double>(m.swap_max >> 20) : -1.0, 0);
+            out.push_back(line.count("trims", m.trims).word("unit", "MiB").text());
+        }
     }
     {
         const uint64_t times = q.shown - p.shown;

@@ -46,6 +46,25 @@ static perf::Counts counts_of(std::initializer_list<std::pair<double, int>> fram
 }
 
 static void times() {
+    {
+        perf::GameIntervals intervals;
+        perf::Counts sample;
+        intervals.commit(kMs, -1, {});
+        intervals.commit(51 * kMs, -1, {1,2,3,4});
+        intervals.read(sample);
+        CHECK(sample.frames == 1 && sample.slow.ns == 50 * kMs && sample.slow.cpu_ns == -1);
+        intervals.commit(67 * kMs, 4 * kMs, {10,20,30,40});
+        intervals.commit(222 * kMs, 43 * kMs, {11,22,33,44});
+        intervals.commit(282 * kMs, 18 * kMs, {90,90,90,90});
+        intervals.commit(1282 * kMs, 35 * kMs, {});
+        intervals.read(sample);
+        CHECK(sample.frames == 4 && sample.gaps == 1 && sample.slow.ns == 155 * kMs);
+        CHECK(sample.slow.cpu_ns == 43 * kMs && sample.slow.waits.gpu == 1 && sample.slow.waits.limit == 2);
+        CHECK(sample.slow.waits.acquire == 3 && sample.slow.waits.overshoot == 4);
+        intervals.commit(1332 * kMs - 1, 0, {});
+        intervals.read(sample);
+        CHECK(sample.frames == 5 && sample.slow.ns == 0);
+    }
     // Ninety-nine frames of 16.6 ms and one of 100: the average hardly moves, the low one per cent is that frame.
     const perf::Summary s = perf::summarize(counts_of({{16.62, 99}, {100.5, 1}}));
     CHECK(s.frames == 100 && s.gaps == 0);
@@ -213,6 +232,29 @@ static void lines() {
         CHECK(value(replay, "frame_budget", "ge100") == "1" && value(replay, "frame", "gaps") == "1");
         CHECK(value(replay, "frame_budget", "wake1") == "2");
         CHECK(value(replay, "frame_budget", "capped") == "0" && value(replay, "frame_budget", "changed") == "0");
+        CHECK(value(replay, "limiter", "late_ms") == "unsupported");
+        CHECK(value(replay, "slow_frame", "cpu_ms") == "(no line)");
+        after.f.standard_waits = 1;
+        before.f.timer_waits = 100;
+        after.f.timer_waits = 107;
+        after.f.fallback_waits = 2;
+        after.f.overshoot_ns = 5 * kMs;
+        after.game.slow = {100 * kMs, -1, {12 * kMs, 3 * kMs, 2 * kMs, 1 * kMs}};
+        game::PerfExtra info;
+        info.memory.add(0, 0, 0, 0, false);
+        replay = performance_lines("30s", before, after, info, true);
+        CHECK(value(replay, "limiter", "late_ms") == "0.50" && value(replay, "limiter", "sleeps") == "10");
+        CHECK(value(replay, "limiter", "timerfd") == "7" && value(replay, "limiter", "fallback") == "2");
+        CHECK(value(replay, "slow_frame", "cpu_ms") == "unsupported" && value(replay, "slow_frame", "wall_ms") == "100.00");
+        CHECK(value(replay, "slow_frame", "gpu_wait_ms") == "12.00" && value(replay, "slow_frame", "late_ms") == "1.00");
+        CHECK(value(replay, "memory_window", "swap_max") == "unsupported" && value(replay, "memory_window", "available_min") == "unsupported");
+        info.memory.add(8192ull << 20, 1600ull << 20, 1700ull << 20, 0, true);
+        info.memory.add(8192ull << 20, 1024ull << 20, 1500ull << 20, 0, false);
+        info.memory.trims = 1;
+        replay = performance_lines("30s", before, after, info, true);
+        CHECK(value(replay, "memory_window", "available_min") == "1024" && value(replay, "memory_window", "rss_max") == "1700");
+        CHECK(value(replay, "memory_window", "swap_max") == "0" && value(replay, "memory_window", "trims") == "1");
+        for (const auto& row : replay) CHECK(reads(row));
         after.f.last_thermal_ns = before.f.now_ns + 1;
         after.f.limit_changes = 2;
         after.f.generated_by_game = 10;
@@ -467,6 +509,326 @@ static void gpu_units() {
     CHECK(find("gpu_barriers").empty());  // only with the check on
 }
 
+// What the dispatches are made of: MACHLATOR_GPU_DETAIL.
+static void gpu_detail() {
+    using perf::DetailImage;
+    perf::GpuDetails sum;
+    perf::DetailDispatch esm;
+    esm.id = 0xdeb78e9a11efull;
+    const auto set = [](uint32_t (&to)[3], uint32_t x, uint32_t y, uint32_t z) { to[0] = x, to[1] = y, to[2] = z; };
+    set(esm.group, 16, 16, 1);
+    set(esm.threads, 1536, 1536, 1);
+    DetailImage in{.format = "Depth32Float", .w = 1536, .h = 1536, .slot = 7, .packed = DetailImage::kYes, .target = true};
+    DetailImage to{.format = "R32Float", .w = 1536, .h = 1536, .layer = 4, .slot = 8, .access = DetailImage::kWrite,
+                   .packed = DetailImage::kNo, .storage = true};
+    esm.images = {in, to};
+    perf::DetailDispatch other = esm;
+    other.images[1].slot = 9;  // the next slice
+    perf::DetailDispatch small;
+    small.id = 0xabc;
+    set(small.group, 8, 8, 1);
+    perf::DetailDispatch tables = small;
+    tables.id = 0xdef;
+    tables.in_table = true;
+    tables.images = {in};
+    for (int frame = 0; frame < 2; ++frame) {
+        std::vector<perf::DetailBuffer> f(1);
+        // The second esm is the same work, as far as anyone can tell. small names no image: nothing says that it is the same;
+        // neither do images that are not all known.
+        f[0].dispatches = {esm, esm, other, small, small, tables, tables};
+        if (frame == 0) {
+            perf::DetailDraws& w = f[0].draws;
+            w.draws[1] = 400, w.verts[1] = 2'000'000, w.cached_verts[1] = 1'000'000;
+            w.draws[0] = 100, w.verts[0] = 500'000, w.pulled_verts[0] = 100'000, w.cached_index_verts[0] = 6000;
+        }
+        sum.add(f, {});
+    }
+    perf::GpuDetail d = sum.take();
+    CHECK(sum.take().frames == 0 && d.frames == 2 && d.dispatches == 14 && d.rows.size() == 3 && d.left_out == 0);
+    CHECK(d.rows[0].last.id == esm.id && d.rows[0].n == 6 && d.rows[0].same == 2 && d.rows[1].same == 0 && d.rows[2].same == 0);
+
+    perf::GpuReport g;
+    CHECK(game::gpu_detail_lines("30s", d, g).empty());  // nothing is measured
+    g.state = perf::GpuReport::State::kOn;
+    CHECK(game::gpu_detail_lines("30s", d, g).empty());  // off
+    d.on = true;
+    std::vector<std::string> l = game::gpu_detail_lines("30s", d, g);
+    CHECK(l.size() == 7);  // all, three kinds, the images of two, the draws
+    CHECK(l[0] == "stage=performance check=gpu_compute_detail span=30s frames=2 timing=shared dispatches=7.00 kinds=3 left_out=0");
+    CHECK(l[1] == "stage=performance check=gpu_compute_detail span=30s top=1 id=deb78e9a11ef times=3.00 ms=unsupported group=16x16x1 "
+                  "threads=1536x1536x1 same=1.00 waves=fixed images=2 tables=0");
+    CHECK(l[2] == "stage=performance check=gpu_compute_images span=30s id=deb78e9a11ef part=1/1 "
+                  "list=r/1536x1536/Depth32Float/m0+1/l0+1/t/compressed,w/1536x1536/R32Float/m0+1/l4+1/s/plain");
+    CHECK(l[3] == "stage=performance check=gpu_compute_detail span=30s top=2 id=000000000abc times=2.00 ms=unsupported group=8x8x1 "
+                  "threads=indirect same=0.00 waves=fixed images=0 tables=0");
+    CHECK(l[6] == "stage=performance check=gpu_memory_access span=30s draws=250.0 kverts=1250.0 cached_kverts=500.0 cached_index_kverts=3.0 "
+                  "pulled_kverts=50.0 depth_kverts=1000.0 depth_cached_kverts=500.0");
+    // Each dispatch timed alone: the kind's own time, a measured frame.
+    d.split = true;
+    d.rows[0].last.free_waves = true;
+    g.frames = 2;
+    d.rows[0].timed = 6, d.rows[0].ns = 9e6;
+    l = game::gpu_detail_lines("30s", d, g, 1);
+    CHECK(l.size() == 4 && l[0].find(" timing=split ") != std::string::npos);
+    CHECK(l[1].find(" times=3.00 ms=4.50 group=") != std::string::npos && l[1].find(" waves=driver ") != std::string::npos);
+    // The largest there can be: the lines still fit, and the images go over as many as three.
+    perf::GpuDetail big = d;
+    big.rows.resize(1);
+    perf::DetailDispatch& k = big.rows[0].last;
+    set(k.group, 65535, 65535, 65535);
+    set(k.threads, UINT32_MAX, UINT32_MAX, UINT32_MAX);
+    k.images.assign(32, {.format = "a_format_with_a_very_long_name_indeed", .w = 16384, .h = 16384, .mips = 15, .layers = 2048,
+                         .access = DetailImage::kReadWrite, .packed = DetailImage::kNo, .storage = true, .target = true});
+    big.rows[0].n = big.dispatches = 99'999'999;
+    for (uint64_t(&v)[2] : {std::ref(big.draws), std::ref(big.verts), std::ref(big.cached_verts), std::ref(big.cached_index_verts),
+                            std::ref(big.pulled_verts)}) {
+        v[0] = v[1] = 9'999'999'999ull;
+    }
+    l = game::gpu_detail_lines("600s", big, g);
+    CHECK(l.size() == 6 && l[2].find(" part=1/3 ") != std::string::npos);
+    for (const std::string& one : l) CHECK(one.size() <= trace::kMaxText);
+
+    perf::GpuOptions o;
+    CHECK(game::gpu_option_lines("30s", o).empty());
+    o.asked = true;
+    o.waves = "on", o.free_functions[0] = 120, o.kept_functions[0] = 3, o.free_functions[1] = 40, o.kept_functions[1] = 9;
+    o.mip_storage = "other", o.mip_images[0] = 2, o.mip_images[1] = 11, o.mip_bytes[1] = 24ull << 20;
+    o.shared_buffers = "uncached_large", o.shared_n[0] = 5, o.shared_n[1] = 900, o.shared_bytes[0] = 512ull << 20, o.shared_bytes[1] = 64ull << 20;
+    l = game::gpu_option_lines("30s", o);
+    CHECK(l.size() == 2);
+    CHECK(l[0] == "stage=performance check=gpu_waves span=30s state=on free_fragment=120 kept_fragment=3 free_compute=40 kept_compute=9");
+    CHECK(l[1] == "stage=performance check=gpu_memory_options span=30s mip_storage=other mip_plain=2 mip_plain_mib=0.0 mip_left=11 mip_left_mib=24.0 "
+                  "shared_buffers=uncached_large shared_cached=900 shared_cached_mib=64.0 shared_uncached=5 shared_uncached_mib=512.0");
+}
+
+static perf::DetailImage image(uint64_t memory, perf::DetailImage::Access access, uint32_t mip = 0) {
+    perf::DetailImage m{.format = "R32Float", .w = 1536, .h = 1536, .mip = mip, .slot = static_cast<uint32_t>(memory * 16 + mip), .memory = memory, .access = access};
+    return m;
+}
+static perf::DetailDispatch dispatch(uint64_t id, uint32_t group, uint32_t threads, uint32_t unit = perf::DetailDispatch::kNoUnit) {
+    perf::DetailDispatch d;
+    d.id = id, d.unit = unit;
+    d.group[0] = d.group[1] = group, d.group[2] = 1;
+    d.threads[0] = d.threads[1] = threads, d.threads[2] = threads ? 1 : 0;
+    d.looked.decoded = true;
+    return d;
+}
+static perf::GpuUnit timed(double at, double ms, uint32_t dispatches = 1) {
+    return unit(perf::UnitKind::kDispatch, 0, false, 64, 64, dispatches, at, ms);
+}
+
+// The dispatches and the times are of the same frames, whatever becomes of a frame.
+static void gpu_detail_frames() {
+    perf::GpuFrames times;
+    perf::GpuDetails details;
+    // What gpu_pass::close_frame_locked does with a frame.
+    const auto close = [&](double ms, bool whole) {
+        std::vector<perf::GpuBuffer> f(1);
+        f[0].end_ns = ms * 1e6, f[0].units = {timed(0, 1)};
+        std::vector<perf::DetailBuffer> d(1);
+        d[0].dispatches = {dispatch(1, 8, 64, 0)};
+        d[0].draws.draws[0] = 10;
+        if (times.add(f, 1920, 1080, whole)) details.add(d, f);
+    };
+    close(5, true);
+    close(5, false);  // a buffer is missing
+    close(0, true);   // its timestamps stand still
+    close(5, true);
+    perf::GpuReport g = times.take();
+    perf::GpuDetail d = details.take();
+    CHECK(g.frames == 2 && g.partial == 1 && g.flat == 1 && d.frames == g.frames && d.dispatches == 2 && d.draws[0] == 20);
+    CHECK(d.rows.size() == 1 && d.rows[0].timed == 2 && near(d.rows[0].ns, 2e6, 1));
+    // The window behind it begins with nothing of this one.
+    close(5, true);
+    g = times.take(), d = details.take();
+    CHECK(g.frames == 1 && d.frames == 1 && d.rows[0].n == 1 && d.rows[0].lists == 1);
+}
+
+// One kernel with two group sizes and by an indirect buffer: three kinds, each with its own time and not that of all three.
+static void gpu_detail_groups() {
+    perf::GpuDetails sum;
+    std::vector<perf::GpuBuffer> t(1);
+    t[0].units = {timed(0, 1), timed(1, 2), timed(3, 4), timed(7, 8, 2)};
+    std::vector<perf::DetailBuffer> f(1);
+    f[0].dispatches = {dispatch(0xabc, 8, 64, 0), dispatch(0xabc, 16, 64, 1), dispatch(0xabc, 8, 0, 2), dispatch(0xdef, 8, 64, 3), dispatch(0xdef, 8, 64, 3)};
+    sum.add(f, t);
+    perf::GpuDetail d = sum.take();
+    d.on = d.split = true;
+    CHECK(d.rows.size() == 4);
+    const auto row = [&d](uint64_t id, uint32_t group, uint32_t threads) {
+        for (const auto& r : d.rows) {
+            if (r.last.id == id && r.last.group[0] == group && r.last.threads[0] == threads) return r;
+        }
+        return perf::GpuDetail::Row{};
+    };
+    CHECK(near(row(0xabc, 8, 64).ns, 1e6, 1) && near(row(0xabc, 16, 64).ns, 2e6, 1) && near(row(0xabc, 8, 0).ns, 4e6, 1));
+    CHECK(row(0xdef, 8, 64).timed == 0);  // two in one unit: neither's time
+    const std::vector<const perf::GpuDetail::Row*> by = d.by_time();
+    CHECK(by.size() == 3 && by[0]->indirect() && by[1]->last.group[0] == 16);
+
+    perf::GpuReport g;
+    g.state = perf::GpuReport::State::kOn, g.frames = 1;
+    std::vector<std::string> l = game::gpu_detail_lines("30s", d, g);
+    CHECK(l[1].find(" id=000000000def ") != std::string::npos && l[1].find(" ms=unsupported ") != std::string::npos);
+    int seen = 0;
+    for (const std::string& one : l) {
+        seen += one.find("id=000000000abc times=1.00 ms=1.00 group=8x8x1 threads=64x64x1") != std::string::npos;
+        seen += one.find("id=000000000abc times=1.00 ms=2.00 group=16x16x1 threads=64x64x1") != std::string::npos;
+        seen += one.find("id=000000000abc times=1.00 ms=4.00 group=8x8x1 threads=indirect") != std::string::npos;
+    }
+    CHECK(seen == 3);
+    // By work the indirect one is last, by time first.
+    l = game::gpu_compute_lines("30s", d, g);
+    CHECK(l[0] == "stage=performance check=gpu_compute_row span=30s row=1 work=4 id=000000000abc variants=3 group=8x8x1 threads=indirect times=1.00 "
+                  "timed=1.00 ms=4.00 pct=57.1");
+    CHECK(l.size() == 9 && l[6].find(" row=4 work=1 id=000000000def variants=1 ") != std::string::npos && l[6].find(" timed=0.00 ms=unsupported pct=unsupported") != std::string::npos);
+    // Without timestamps nothing is measured, and no number says otherwise.
+    g.state = perf::GpuReport::State::kUnsupported;
+    CHECK(game::gpu_detail_lines("30s", d, g).empty() && game::gpu_compute_lines("30s", d, g).empty());
+}
+
+// Encoders with several dispatches in one unit (no split): the few with a time come first, then the indirect ones by how often
+// they come, and only then the large ones there is room for.
+static void gpu_detail_sizeless() {
+    perf::GpuDetails sum;
+    std::vector<perf::GpuBuffer> t(1);
+    t[0].units = {timed(0, 9, 50), timed(9, 1)};
+    std::vector<perf::DetailBuffer> f(1);
+    for (uint32_t i = 0; i < 40; ++i) f[0].dispatches.push_back(dispatch(0x100 + i, 8, 4096 - 8 * i, 0));
+    for (uint32_t i = 0; i < 6; ++i) f[0].dispatches.insert(f[0].dispatches.end(), i + 1, dispatch(0xa00 + i, 8, 0, 0));
+    f[0].dispatches.push_back(dispatch(0xb00, 8, 16, 1));
+    sum.add(f, t);
+    perf::GpuDetail d = sum.take();
+    d.on = true;
+    perf::GpuReport g;
+    g.state = perf::GpuReport::State::kOn, g.frames = 1;
+    std::string ids;
+    for (const std::string& one : game::gpu_compute_lines("30s", d, g)) {
+        if (one.find("check=gpu_compute_row ") != std::string::npos) ids += one.substr(one.find(" id=") + 13, 3) + " ";
+    }
+    CHECK(ids == "b00 a05 a04 a03 a02 100 101 102 103 104 105 106 107 108 109 10a ");
+}
+
+// What is not known never reads as nothing, and a poorer look does not take the place of a better one.
+static void gpu_detail_known() {
+    using perf::DetailImage;
+    perf::GpuDetails sum;
+    std::vector<perf::GpuBuffer> t(1);
+    perf::GpuUnit shadow = unit(perf::UnitKind::kPass, 0, true, 1536, 1536, 9, 0, 1);
+    shadow.cls = perf::GpuClass::kShadow;
+    t[0].units = {shadow, timed(1, 1), timed(2, 1), timed(3, 1), timed(4, 1), timed(5, 1)};
+    std::vector<perf::DetailBuffer> f(1);
+    f[0].passes = {{0, 0, {5}}};
+    perf::DetailDispatch make = dispatch(0x111, 8, 1536, 1);  // the map, squared
+    make.images = {image(5, DetailImage::kRead), image(6, DetailImage::kWrite)};
+    make.inputs = 77, make.inputs_known = true;
+    perf::DetailDispatch again = make;
+    again.unit = 2;
+    perf::DetailDispatch blur = dispatch(0x222, 8, 1536, 3);
+    blur.images = {image(6, DetailImage::kRead), image(6, DetailImage::kWrite, 1), image(9, DetailImage::kRead)};
+    blur.looked.table = 3, blur.looked.writes = true;
+    perf::DetailDispatch poor = blur;  // its table could not be read this time
+    poor.unit = 4, poor.images.clear(), poor.looked.unread = 3, poor.in_table = true;
+    perf::DetailDispatch level = dispatch(0x333, 8, 768, 5);
+    level.images = {image(6, DetailImage::kRead, 1), image(6, DetailImage::kRead, 2)};
+    level.looked.open = 1, level.in_table = true;
+    f[0].dispatches = {make, again, blur, poor, level};
+    sum.add(f, t);
+    perf::GpuDetail d = sum.take();
+    d.on = d.split = true;
+    perf::GpuReport g;
+    g.state = perf::GpuReport::State::kOn, g.frames = 1;
+    std::string all;
+    for (const std::string& one : game::gpu_compute_lines("30s", d, g)) all += one + "\n";
+    const auto has = [&all](const char* what) {
+        const bool found = all.find(what) != std::string::npos;
+        if (!found) std::printf("no \"%s\" in\n%s", what, all.c_str());
+        return found;
+    };
+    CHECK(has("id=000000000111 air=decoded images=2 direct=0 table=0 empty=0 gone=0 unread=0 open=0 listed=2.00 lists=1 writes=0 compared=2.00 repeats=1.00\n"));
+    CHECK(has("id=000000000111 part=1/1 listed=2/2 list=r/1536x1536/R32Float/shadow,w/1536x1536/R32Float/output\n"));
+    // The look that found all stays, and the other one is seen in `listed`. Nothing can be said about repeats.
+    CHECK(has("id=000000000222 air=decoded images=3 direct=0 table=3 empty=0 gone=0 unread=0 open=0 listed=1.00 lists=2 writes=1 compared=0.00 repeats=unsupported\n"));
+    CHECK(has("list=r/1536x1536/R32Float/cs_000000000111,w/1536x1536/R32Float/output,r/1536x1536/R32Float/unseen\n"));
+    // By level: the one the kernel before wrote, and one that nobody wrote in the frame.
+    CHECK(has("id=000000000333 air=decoded images=2 direct=0 table=0 empty=0 gone=0 unread=0 open=1 listed=0.00"));
+    CHECK(has("list=r/1536x1536/R32Float/cs_000000000222,r/1536x1536/R32Float/unseen\n"));
+    CHECK(has("check=gpu_memory_large span=30s min_mib=1 large_kverts=0.0 large_pct=unsupported depth_large_kverts=0.0 depth_large_pct=unsupported "
+              "indexed_kverts=0.0 large_index_kverts=0.0 large_index_pct=unsupported\n"));
+    // In the lines there were: the images of the good look, and `tables` where some are missing.
+    all.clear();
+    for (const std::string& one : game::gpu_detail_lines("30s", d, g)) all += one + "\n";
+    CHECK(has("id=000000000222 times=2.00 ms=2.00 group=8x8x1 threads=1536x1536x1 same=0.00 waves=fixed images=3 tables=0\n"));
+    CHECK(has("same=0.00 waves=fixed images=2 tables=1\n"));
+}
+
+// Half an hour of frames with ever new sizes: the sums go on, what there is no room for is said, and no line is cut.
+static void gpu_detail_long() {
+    perf::GpuDetails sum;
+    std::vector<perf::GpuBuffer> t(1);
+    t[0].units = {timed(0, 1), timed(1, 1)};
+    constexpr uint32_t kFrames = 7000, kSizes = 200;
+    for (uint32_t i = 0; i < kFrames; ++i) {
+        std::vector<perf::DetailBuffer> f(1);
+        f[0].dispatches = {dispatch(1, 8, 1024, 0), dispatch(2, 8, 8 + i % kSizes * 8, 1)};
+        f[0].dispatches[0].images = {image(i + 1, perf::DetailImage::kRead)};
+        f[0].draws.verts[0] = 40'000'000, f[0].draws.large_verts[0] = 30'000'000;
+        f[0].draws.indexed_verts[0] = 40'000'000, f[0].draws.large_index_verts[0] = 10'000'000;
+        sum.add(f, t);
+    }
+    perf::GpuDetail d = sum.take();
+    constexpr uint64_t kRoom = perf::GpuDetail::kMaxRows;
+    CHECK(d.frames == kFrames && d.dispatches == 2 * kFrames && d.rows.size() == kRoom && d.left_out == (kSizes - (kRoom - 1)) * (kFrames / kSizes));
+    CHECK(d.rows[0].n == kFrames && d.rows[0].timed == kFrames && near(d.rows[0].ns, kFrames * 1e6, 1e3) && d.rows[0].lists == perf::GpuDetail::kMaxLists);
+    d.on = true;
+    perf::GpuReport g;
+    g.state = perf::GpuReport::State::kOn, g.frames = kFrames;
+    std::vector<std::string> l = game::gpu_compute_lines("30s", d, g);
+    CHECK(l[1].find(" lists=64+ ") != std::string::npos);
+    CHECK(l.back().find(" large_kverts=30000.0 large_pct=75.0 ") != std::string::npos && l.back().find(" large_index_pct=25.0") != std::string::npos);
+    // The largest there can be.
+    for (perf::GpuDetail::Row& r : d.rows) {
+        perf::DetailDispatch& k = r.last;
+        for (int i = 0; i < 3; ++i) k.group[i] = 65535, k.threads[i] = UINT32_MAX;
+        k.images.assign(64, {.format = "a_format_with_a_very_long_name_indeed", .w = 16384, .h = 16384, .access = perf::DetailImage::kReadWrite});
+        for (uint32_t i = 0; i < 64; ++i) k.images[i].w -= i;
+        r.peers.assign(64, {perf::DetailPeer::kKernel, perf::GpuClass::kCompute, 0xffffffffffffull});
+        k.looked = {true, 128, 64, 128, 128, 64, 64, true};
+        r.n = r.listed = r.compared = r.repeats = r.timed = 999ull * kFrames, r.ns = 99999e6 * kFrames;
+    }
+    for (int i = 0; i < 2; ++i) {
+        for (uint64_t* v : {d.verts, d.large_verts, d.indexed_verts, d.large_index_verts}) v[i] = 9'999'999'999ull * kFrames;
+    }
+    l = game::gpu_compute_lines("600s", d, g);
+    CHECK(l.size() == 16 * (2 + 3) + 1);
+    for (const std::string& one : l) {
+        CHECK(one.size() <= trace::kMaxText);
+        if (one.size() > trace::kMaxText) std::printf("%zu %s\n", one.size(), one.c_str());
+    }
+}
+
+// The options' line of a long run did not fit, and its last number was cut to another one (123456.0 to 1).
+static void gpu_option_lengths() {
+    perf::GpuOptions o;
+    o.asked = true, o.waves = "unsupported", o.mip_storage = "plain", o.shared_buffers = "uncached_large";
+    o.free_functions[0] = o.free_functions[1] = o.kept_functions[0] = o.kept_functions[1] = 999'999'999;
+    o.mip_images[0] = o.mip_images[1] = 123'456, o.shared_n[0] = o.shared_n[1] = 12'345'678;
+    o.mip_bytes[0] = o.mip_bytes[1] = o.shared_bytes[0] = o.shared_bytes[1] = 123'456ull << 20;
+    std::vector<std::string> l = game::gpu_option_lines("30s", o);
+    CHECK(l.size() == 3 && l[0].size() <= trace::kMaxText);
+    CHECK(l[1] == "stage=performance check=gpu_memory_options span=30s part=1/2 mip_storage=plain mip_plain=123456 mip_plain_mib=123456.0 mip_left=123456 "
+                  "mip_left_mib=123456.0");
+    CHECK(l[2] == "stage=performance check=gpu_memory_options span=30s part=2/2 shared_buffers=uncached_large shared_cached=12345678 "
+                  "shared_cached_mib=123456.0 shared_uncached=12345678 shared_uncached_mib=123456.0");
+    // One character less than too long stays the line it always was; what comes out is what went in.
+    const auto of = [&o](uint64_t n) { return o.shared_n[0] = n, game::gpu_option_lines("30s", o); };
+    o.mip_images[0] = o.mip_images[1] = 1, o.shared_n[1] = 1, o.mip_bytes[0] = o.mip_bytes[1] = 1ull << 20;
+    uint64_t n = 1;
+    while (n < 1'000'000'000'000'000'000ull && of(n).size() == 2) n *= 10;
+    CHECK(of(n).size() == 3 && of(n / 10).size() == 2 && of(n / 10)[1].size() == trace::kMaxText);
+    CHECK(of(n)[2].find(" shared_uncached_mib=123456.0") != std::string::npos && of(n / 10)[1].find(" shared_uncached_mib=123456.0") != std::string::npos);
+}
+
 // Samples that are not there must not read as short times.
 static void gpu_samples() {
     using perf::GpuBefore, perf::GpuLoss, perf::UnitKind;
@@ -523,6 +885,13 @@ static void gpu_samples() {
 int main() {
     times();
     gpu_units();
+    gpu_detail();
+    gpu_detail_frames();
+    gpu_detail_groups();
+    gpu_detail_sizeless();
+    gpu_detail_known();
+    gpu_detail_long();
+    gpu_option_lengths();
     gpu_samples();
     where();
     rendering();

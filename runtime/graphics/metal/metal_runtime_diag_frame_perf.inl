@@ -8,7 +8,10 @@
 namespace frame_perf {
 std::atomic<bool> g_on{false};
 inline bool on() { return g_on.load(std::memory_order_relaxed); }
-perf::Histogram g_game, g_shown;
+perf::GameIntervals g_game;
+perf::Histogram g_shown;
+std::atomic<uint64_t> g_overshoot_ns{0};
+perf::WaitTotals wait_totals();
 perf::SceneSizes g_scene;
 std::atomic<uint64_t> g_generated_by_game{0};
 std::atomic<uint64_t> g_shown_n{0}, g_shown_generated{0}, g_failed{0}, g_call_ns{0}, g_latency_ns{0};
@@ -23,16 +26,16 @@ void game_frame(int64_t now, bool generated) {
         g_generated_by_game.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    static int64_t s_last = 0, s_cpu = 0;
+    static int64_t s_cpu = 0;
     static pthread_t s_thread{};
-    if (s_last != 0) g_game.add(now - s_last);
-    s_last = now;
     timespec ts{};
-    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return;
-    const int64_t cpu = static_cast<int64_t>(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+    const bool read_cpu = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0;
+    const int64_t cpu = read_cpu ? static_cast<int64_t>(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec : 0;
     const bool same = s_cpu != 0 && pthread_equal(s_thread, pthread_self());
-    if (same && cpu > s_cpu && cpu - s_cpu < perf::kGapNs) {
-        g_thread_cpu_ns.fetch_add(static_cast<uint64_t>(cpu - s_cpu), std::memory_order_relaxed);
+    const int64_t elapsed = same && cpu >= s_cpu && cpu - s_cpu < perf::kGapNs ? cpu - s_cpu : -1;
+    g_game.commit(now, elapsed, wait_totals());
+    if (elapsed > 0) {
+        g_thread_cpu_ns.fetch_add(static_cast<uint64_t>(elapsed), std::memory_order_relaxed);
         g_thread_frames.fetch_add(1, std::memory_order_relaxed);
     }
     s_thread = pthread_self();

@@ -216,6 +216,13 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     uint32_t unread_from_draws = 0;
     uint64_t unread_from_verts = 0;
     uint64_t late_bytes[kMaxColorAttachments + 1]{};
+    struct {  // MACHLATOR_GPU_DETAIL (detail_draw)
+        uint32_t cached_slots = 0;  // vertex buffers in memory the CPU's caches hold
+        uint32_t large_slots = 0;   // ... of at least 1 MiB
+        uint32_t draws = 0;
+        uint64_t verts = 0, cached_verts = 0, cached_index_verts = 0, pulled_verts = 0;
+        uint64_t indexed_verts = 0, large_verts = 0, large_index_verts = 0;
+    } detail;
     // Instances of the direct draws and the number of indirect draws (gbuf_log, 0.4.45).
     uint64_t prof_inst = 0;
     uint32_t prof_indirect = 0;

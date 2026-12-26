@@ -1302,6 +1302,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         sync_test::full_barrier(cb->cmd, sync_test::kRpBegin);
         pass_bytes::pass(ads, drawn.extent, want_layers);
         gpu_pass::pass_begin(cb, sig.color_count(), sig.ds != VK_FORMAT_UNDEFINED, ext.width, ext.height);
+        if (__builtin_expect(cb->gpu_marks != nullptr, 0) && gpu_detail::on()) gpu_detail::note_pass(cb, att_tex.data(), att_tex.size());
         vkCmdBeginRenderPass(cb->cmd, &rpbi,
                              parallel ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
     }
@@ -1525,10 +1526,20 @@ inline void enc_set_view_word(StageArgs& args, bool& dirty, uint64_t idx, uint32
     if (stage_args_slot_in_table(idx)) dirty = true;
 }
 
+bool in_cached_memory(const MlrMTLBuffer* b) {
+    return (g_vk->memory_type_flags(b->vk_buf.mem_type) & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+}
+
 // Records a vertex-stage buffer both as a device address (argument buffers / vertex pulling) and as
 // VkBuffer + offset (fixed-function vertex input of PSOs with an MTLVertexDescriptor).
 void enc_set_vertex_buffer(MlrMTLRenderCommandEncoder* enc, MlrMTLBuffer* buf, uint64_t off, uint64_t idx) {
     if (!enc || idx >= 32) return;
+    if (__builtin_expect(gpu_detail::on(), 0)) {
+        const uint32_t bit = 1u << idx;
+        const bool cached = buf && in_cached_memory(buf);
+        enc->detail.cached_slots = cached ? enc->detail.cached_slots | bit : enc->detail.cached_slots & ~bit;
+        enc->detail.large_slots = cached && buf->vk_buf.size >= perf::DetailDraws::kLarge ? enc->detail.large_slots | bit : enc->detail.large_slots & ~bit;
+    }
     heapmem::back_bound(buf ? &buf->vk_buf : nullptr, off);
     uint64_t base = buf ? buf->vk_buf.device_address : 0;
     uint64_t bda = base ? (base + off) : 0;

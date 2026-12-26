@@ -211,6 +211,7 @@ struct MlrMTLFunction : objc::ObjcObject, ShaderFacts {
     // Its MTLArguments for pipeline reflection (metal_runtime_reflection.inl), kept the same way.
     std::atomic<void*> reflection_arguments{nullptr};
     std::atomic<uint8_t> memory_access{0};  // shader_access::Access bits (MACHLATOR_JOIN_PASSES); 0 = not looked at
+    std::atomic<uint8_t> lanes{0};  // lanes::Lanes (MACHLATOR_FREE_WAVES); 0 = not looked at
     std::atomic<bool> no_reflection{false};  // its AIR was asked for and is not there: not read from the disk again
     // What -name and -label answer: one NSString made on the first call and kept (+1) for the function's life. Up to
     // 0.4.2 each call made a new string that nobody released (issue 28).
@@ -585,6 +586,15 @@ struct GpuMarks {
     const void* encoder = nullptr;  // the last one that dispatched
     bool went_on = false;           // the next dispatch goes on where the encoder before ended
     uint32_t repeats = 0;           // wide barriers with nothing recorded since the last one
+    // MACHLATOR_GPU_DETAIL (gpu_detail::g_mtx): what was recorded, and of the dispatches that take textures out of the game's
+    // tables the buffers they were given: they are asked when the buffer is committed.
+    struct Asks {
+        uint32_t dispatch = 0;  // place in detail.dispatches
+        const KernelPaths* paths = nullptr;
+        uint64_t buffers[32];
+    };
+    perf::DetailBuffer detail;
+    std::vector<Asks> asks;
 };
 // The VkCommandBuffer a Metal command buffer records into. With MACHLATOR_JOIN_PASSES=1 (metal_runtime_rec_pass_join.inl) the
 // render pass of an ended encoder may still be open in it, for the next encoder to go on with: whoever takes the handle to
