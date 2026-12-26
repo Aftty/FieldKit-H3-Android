@@ -981,7 +981,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
                     : (a->load_action == 0) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
                                             : VK_ATTACHMENT_LOAD_OP_LOAD;
         ad.storeOp = (a->store_action == 0) ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
-        if (a->store_action == 4) pass_bytes::late(ad.format, drawn.extent, want_layers);
+        if (a->store_action == 4) pass_bytes::late(enc, i, ad.format, drawn.extent, want_layers);
         // A resolveTexture: the multisample texture is a single-sampled image here, so MultisampleResolve (2) /
         // StoreAndMultisampleResolve (3) is a copy into the resolve texture when the pass ends (msaa_resolve::). The
         // action may still be Unknown (4) now and be named through setColorStoreAction:atIndex: (Unity), so every
@@ -1043,7 +1043,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         ad.storeOp = !has_d ? VK_ATTACHMENT_STORE_OP_DONT_CARE : (da ? ds_store_op(da->store_action) : VK_ATTACHMENT_STORE_OP_STORE);
         ad.stencilLoadOp = !has_s ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : (sa ? ds_load_op(sa->load_action) : VK_ATTACHMENT_LOAD_OP_LOAD);
         ad.stencilStoreOp = !has_s ? VK_ATTACHMENT_STORE_OP_DONT_CARE : (sa ? ds_store_op(sa->store_action) : VK_ATTACHMENT_STORE_OP_STORE);
-        if (da && da->store_action == 4) pass_bytes::late(ad.format, drawn.extent, want_layers);
+        if (da && da->store_action == 4) pass_bytes::late(enc, kMaxColorAttachments, ad.format, drawn.extent, want_layers);
         const bool loads = ad.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || ad.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
         const VkImageLayout cur = layout_now(ds_tex->vk_img);
         ad.initialLayout = ((loads || partial_area) && cur != VK_IMAGE_LAYOUT_UNDEFINED) ? cur : VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1234,6 +1234,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         }
         enc->fetch_set = fetch_set_for_fb(enc->active_fb, in_views, n_color);
     }
+    const bool follows = cb->enc_since_rp == 0;  // before it is counted below
     {
         uint64_t h = 1469598103934665603ULL ^ (static_cast<uint64_t>(ext.width) << 32 | ext.height);
         for (VkImageView v : views) h = (h ^ reinterpret_cast<uint64_t>(v)) * 1099511628211ULL;
@@ -1294,6 +1295,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     enc->join_blind = parallel;
     enc->join_area = drawn;
     enc->join_layers = fb_layers;
+    pass_count::begin(enc, ads, views, !pass_join::plain(enc) || std::any_of(att_tex.begin(), att_tex.end(), pass_join::in_a_buffer), follows);
     if (!pass_join::go_on_locked(enc, enc->att_hash, std::all_of(ads.begin(), ads.end(), pass_join::loads))) {
         vis_pool_begin_locked(enc, cb);  // occlusion queries: reset outside the pass
         if (enc->probe_pass) frame_probe::dp_pass_begin(enc, cb, parallel, ext.width, ext.height);  // per-draw samples
@@ -1383,6 +1385,7 @@ void enc_bind_pso_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipeline
 void enc_set_pso(MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLRenderPipelineState* pso) {
     if (!enc || !enc->cmd_buf || !pso) return;
     enc->active_pso = pso;
+    pass_count::set_state(enc, pso);
     if (pass_join::on()) {
         enc->join_pso = nullptr;
         pass_join::look_at(pso);

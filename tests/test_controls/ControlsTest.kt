@@ -1903,7 +1903,78 @@ private fun testFieldCamera() {
     }
 }
 
+private fun testOverlayMotion() {
+    val rec = Recorder()
+    val e = engineFor(ControlTemplates.fieldProfile("field2"), rec)
+    val x = W * 0.60f
+    val y = H * 0.44f
+    val move = e.item("move")
+    val dpad = e.item("dpad")
+    val gear = e.item("gear")
+    val a = e.item("a")
+    val action = e.item("x")
+    e.pointerDown(1, x, y, 100)
+    check(!e.pointerMove(1, x + 20f, y, 110), "precision swipe leaves the camera area unchanged")
+    e.tick(120)
+    check(rec.pad[3] > 0f, "swipe still reaches the game without a redraw")
+    check(e.pointerMove(1, x + 110f, y, 130), "draw the camera ring when it opens")
+    check(!e.pointerMove(1, x + 110f, y, 140), "stationary ring")
+    check(e.pointerMove(1, x, y, 150), "draw the centred ring")
+    e.pointerDown(2, move.cx, move.cy, 160)
+    check(!e.syncPointers(intArrayOf(2, 1), 165), "reordered fingers stay held")
+    check(!e.pointerMove(1, x, y, 170), "second finger need not move the ring")
+    check(e.pointerMove(2, move.cx, move.cy - 42f, 170), "movement stick follows the other finger")
+    check(!e.pointerMove(2, move.cx, move.cy - 42f, 180), "stationary movement stick")
+    check(e.syncPointers(intArrayOf(1), 190) && rec.pad[2] == 0f, "redraw a lost movement stick")
+    check(!e.syncPointers(intArrayOf(1), 200), "single finger remains")
+    check(e.syncPointers(intArrayOf(4), 210) && !e.item("look").turning, "replace lost finger with different ID")
+    e.pointerDown(3, dpad.cx, dpad.cy, 220)
+    check(e.pointerMove(3, dpad.cx + 50f, dpad.cy, 230), "D-pad enters right sector")
+    check(!e.pointerMove(3, dpad.cx + 60f, dpad.cy, 240), "same D-pad sector")
+    e.pointerUp(3, dpad.cx, dpad.cy, 250)
+    e.pointerDown(4, gear.cx, gear.cy, 260)
+    check(e.pointerMove(4, x, y, 270), "slide off gear")
+    check(e.pointerMove(4, gear.cx, gear.cy, 280), "slide back onto gear")
+    e.pointerUp(4, gear.cx, gear.cy, 290)
+    e.pointerDown(5, a.cx, a.cy, 300)
+    check(!e.pointerMove(5, a.cx + 1f, a.cy, 310), "button stays held")
+    check(e.pointerMove(5, action.cx, action.cy, 320) && action.pressed && !a.pressed, "slide to adjacent button")
+    e.pointerUp(5, action.cx, action.cy, 330)
+    e.setDirectTouch(true)
+    e.changeMode(true)
+    e.pointerDown(6, x, y, 340)
+    check(e.pointerMove(6, x + 24f, y, 350), "redraw the visible menu cursor")
+    e.pointerUp(6, x, y, 360)
+    check(rec.idle, "movement ends idle")
+}
+
+private fun testTurnTuning() {
+    val x = W * 0.60f
+    val y = H * 0.44f
+    fun speed(reach: Int, curve: Int, distance: Float, turning: Boolean): Float {
+        val r = Recorder()
+        val e = engineFor(ControlTemplates.fieldProfile("field2"), r)
+        e.turnReach = reach
+        e.turnCurve = curve
+        e.pointerDown(1, x, y, 100)
+        e.pointerMove(1, x + distance, y, 110)
+        eq(e.item("look").turning, turning, "threshold at reach $reach")
+        val axis = r.pad[3]
+        e.syncPointers(intArrayOf(1, 9), 120, 1)
+        eq(e.item("look").turning, turning, "keep tracked touch")
+        e.syncPointers(intArrayOf(9, 1), 130, 1)
+        check(!e.item("look").turning && r.idle, "ignore stale touch in unused scratch space")
+        return axis
+    }
+    speed(100, 140, 60f, false)
+    check(speed(60, 140, 60f, true) > 0f, "short reach turns sooner")
+    check(speed(100, 100, 100f, true) > speed(100, 240, 100f, true), "higher curve slows fine turns")
+    eq(speed(100, 100, 160f, true), speed(100, 240, 160f, true), "maximum unchanged")
+}
+
 fun main() {
+    testOverlayMotion()
+    testTurnTuning()
     testFieldLongLock()
     testFieldCamera()
     testFieldEscape()

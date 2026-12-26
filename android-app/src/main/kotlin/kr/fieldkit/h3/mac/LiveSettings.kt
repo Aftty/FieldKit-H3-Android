@@ -4,31 +4,6 @@ import android.content.Context
 import java.io.File
 import java.util.Properties
 
-/** A shortcut edits the same two fields as the launcher spinners. No separate preset state. */
-data class FieldTarget(val height: Int, val fps: Int) {
-    enum class Preset(val target: FieldTarget, val label: String, val hint: String) {
-        COOL(FieldTarget(540, 30), "Battery saver", "Lower the frame limit to reduce heat and power use."),
-        BALANCED(FieldTarget(540, 60), "Balanced", "A higher frame limit at the same resolution."),
-        FAST(FieldTarget(540, 120), "High refresh", "120 FPS requires 8.33 ms per frame and a 120 Hz display."),
-        DETAIL(FieldTarget(720, 60), "Sharp", "Renders about 78% more pixels than 540p.")
-    }
-
-    val preset get() = Preset.entries.firstOrNull { it.target == this }
-    val label get() = "${height}p · " + if (fps == 0) "Unlimited" else "$fps FPS"
-
-    // The in-game slider can set other frame limits, including 0 (unlimited).
-    fun manualChoice(saved: FieldTarget, heights: Collection<Int>): FieldTarget? =
-        if (preset == null) this else saved.takeIf {
-            it.height in heights && (it.fps == 0 || it.fps in LiveSettings.FPS_LIMIT_MIN..LiveSettings.FPS_LIMIT_MAX)
-                && it.preset == null
-        }
-
-    companion object {
-        const val MANUAL_HEIGHT = "fieldkit_manual_height"
-        const val MANUAL_FPS = "fieldkit_manual_fps"
-    }
-}
-
 /**
  * Settings that the in-game panel (GameSettingsPanel) changes while the game runs and the launcher shows as well.
  *
@@ -87,6 +62,8 @@ class LiveSettings {
     var aimSens = 100
     var fieldCamera = ControlsEngine.Camera.HYBRID
     var turnSensitivity = 100
+    var turnReach = 100
+    var turnCurve = 140
     var adaptiveFloor = 0
     /**
      * Keyboard-and-mouse layouts while the game's cursor is free: false = the cursor is under the finger (touch), true =
@@ -193,7 +170,7 @@ class LiveSettings {
     var fpsLimit = 30
 
     // Preserve custom slider values, including the unlimited setting, across launcher edits.
-    fun fieldFpsChoices() = (listOf(20, 25, 30, 40, 45, 60, 90, FPS_LIMIT_MAX) + fpsLimit).distinct().sorted()
+    fun fieldFpsChoices() = (listOf(0, 20, 25, 30, 40, 45, 60, 90, FPS_LIMIT_MAX) + fpsLimit).distinct().sorted()
 
     fun setFieldFps(fps: Int) {
         fpsLimit = fps
@@ -272,8 +249,15 @@ class LiveSettings {
     /** Writes what was changed through this object: the launcher and the game each hold the settings for as long as their screen lives. */
     fun save(ctx: Context) {
         hud.save(ctx.filesDir)
+        saveGame(ctx)
+    }
+
+    // Launcher graphics edits leave the global HUD alone and must report a failed write.
+    internal fun saveGame(ctx: Context): Boolean {
         val mine = toProperties()
-        if (SettingsFile.merge(file(ctx), mine, known)) known = mine
+        if (!SettingsFile.merge(file(ctx), mine, known)) return false
+        known = mine
+        return true
     }
 
     private fun toProperties(): Properties {
@@ -294,6 +278,8 @@ class LiveSettings {
         p.setProperty("field_aim_sens", aimSens.toString())
         p.setProperty("field_camera", fieldCamera.name)
         p.setProperty("field_turn_speed", turnSensitivity.toString())
+        p.setProperty("field_turn_reach", turnReach.toString())
+        p.setProperty("field_turn_curve", turnCurve.toString())
         p.setProperty("field_adaptive_floor", adaptiveFloor.toString())
         p.setProperty(K_POINTER_MOUSE, pointerMouse.toString())
         p.setProperty(K_POINTER_SPEED, pointerSpeed.toString())
@@ -612,6 +598,8 @@ class LiveSettings {
             s.fieldCamera = ControlsEngine.Camera.entries.find { it.name == p.getProperty("field_camera") }
                 ?: ControlsEngine.Camera.HYBRID
             s.turnSensitivity = int("field_turn_speed", 100).coerceIn(20, 200)
+            s.turnReach = int("field_turn_reach", 100).coerceIn(60, 150)
+            s.turnCurve = int("field_turn_curve", 140).coerceIn(100, 240)
             s.adaptiveFloor = int("field_adaptive_floor", 0).takeIf { it == 720 || it == 540 } ?: 0
             s.pointerMouse = bool(K_POINTER_MOUSE, false)
             s.pointerSpeed = int(K_POINTER_SPEED, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)

@@ -6,7 +6,7 @@ before the Kotlin step. The final links take the same ids through --stable-ids.
 
 The PC tests compile some launcher sources without Android (tests/test_overlay, tests/test_controls): test_kotlin()
 writes an R.kt of its own with str() / plural() that read the texts from these files, in the language set by
-`stringsLanguage` ("en", "ru", "uk", "pt", "es", "ko").
+`stringsLanguage` ("en", "ko").
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 RES_DIR = Path(__file__).resolve().parent.parent / "android-app" / "src" / "main" / "res"
-LANG_DIRS = {"en": "values"}
+LANG_DIRS = {"en": "values", "ko": "values-ko"}
 PACKAGE = "kr.fieldkit.h3.mac"
 # Hard keywords of Kotlin and Java: a resource with such a name cannot be named in code (R.string.import).
 KOTLIN_KEYWORDS = {
@@ -119,8 +119,14 @@ def test_kotlin(out: Path, res_dir: Path = RES_DIR, functions: bool = True) -> N
     lines += [f"        const val {n}: Int = {i}" for i, n in enumerate(pnames)]
     lines += ["    }"]
     if not functions:  # the whole app also names the looks and accents of values/themes.xml (Theme.kt)
-        icons = sorted(p.stem for p in (res_dir / "drawable").glob("fk_*.xml"))
-        lines += ["    object drawable {"] + [f"        const val {n}: Int = {i}" for i, n in enumerate(icons)] + ["    }"]
+        for kind in ("drawable", "layout", "color"):
+            entries = {p.stem for p in (res_dir / kind).glob("*.xml")}
+            if kind == "color":
+                for values in (res_dir / "values").glob("*.xml"):
+                    entries.update(e.attrib["name"] for e in ET.parse(values).getroot().findall("color"))
+            lines += [f"    object {kind} {{"]
+            lines += [f"        const val {n}: Int = {i}" for i, n in enumerate(sorted(entries))]
+            lines += ["    }"]
         styles = [e.get("name").replace(".", "_") for e in ET.parse(res_dir / "values" / "themes.xml").getroot() if e.tag == "style"]
         lines += ["    object style {"] + [f"        const val {n}: Int = {i}" for i, n in enumerate(styles)] + ["    }"]
     lines += ["}"]
@@ -128,7 +134,7 @@ def test_kotlin(out: Path, res_dir: Path = RES_DIR, functions: bool = True) -> N
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return
-    lines += ["", "/** The language str() reads: en, ru, uk, pt, es, ko. */", 'var stringsLanguage = "en"', "",
+    lines += ["", "/** The language str() reads: en, ko. */", 'var stringsLanguage = "en"', "",
               "// Each language's texts in name order, joined by U+0000 (U+0001: none in that language). In pieces: a",
               "// constant of the class file holds at most 65535 bytes, and a method (the tables' initializer) 64 KiB.",
               "private fun texts(vararg pieces: String): List<String?> =",

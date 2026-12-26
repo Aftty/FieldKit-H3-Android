@@ -17,18 +17,18 @@ class FieldPadTestActivity : Activity() {
         override fun run() {
             val active = pad.engine.items.filter { it.pressed || it.latched }.joinToString("  ") { it.el.shownLabel }
             val info = when {
-                pad.engine.items.any { it.el.isEscapeButton && it.engaged } -> "Esc · Game menu (save / load)"
-                pad.engine.directTouch -> "Direct touch · Tap, drag or scroll with two fingers\nTap the controller to switch back"
-                pad.engine.isKbm -> active.ifBlank { "Keyboard and mouse" }
+                pad.engine.items.any { it.el.isEscapeButton && it.engaged } -> str(R.string.fk_esc_game_menu_save_load)
+                pad.engine.directTouch -> str(R.string.fk_direct_touch_tap_drag_or_scroll)
+                pad.engine.isKbm -> active.ifBlank { str(R.string.fk_keyboard_and_mouse) }
                 else -> latest
             }
             val state = listOfNotNull(
                 if (pad.engine.items.any { it.latched && it.pressAs == ControlElement.Press.LONG_LOCK })
-                    "B locked · Tap again to release" else null,
-                if (pad.engine.items.any { it.turning && it.pointer >= 0 }) "Continuous turn" else null
+                    str(R.string.fk_b_locked_tap_again_to_release) else null,
+                if (pad.engine.items.any { it.turning && it.pointer >= 0 }) str(R.string.fk_continuous_turn) else null
             ).joinToString("   /   ")
-            val hint = state.ifEmpty { "Touches ${pad.engine.pointerCount}   ·   Tap settings to close" }
-            monitor.text = "Controls    /    ${pad.profile?.name}\n$info\n$hint"
+            val hint = state.ifEmpty { str(R.string.fk_touches_tap_settings_to_close, pad.engine.pointerCount) }
+            monitor.text = str(R.string.fk_controls_n_n, pad.profile?.name, info, hint)
             monitor.postDelayed(this,80)
         }
     }
@@ -76,6 +76,8 @@ class FieldPadTestActivity : Activity() {
             engine.aimSens = live.aimSens
             engine.camera = live.fieldCamera
             engine.turnSensitivity = live.turnSensitivity
+            engine.turnReach = live.turnReach
+            engine.turnCurve = live.turnCurve
             setGyro(live.gyroMode,live.gyroSens,live.gyroInvertX,live.gyroInvertY)
             onGearTap = { finish() }
             onKeyboardTap = { finish() }

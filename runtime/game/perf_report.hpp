@@ -182,6 +182,34 @@ inline std::vector<std::string> gpu_pass_lines(const char* span, const perf::Gpu
     return out;
 }
 
+// ... and how much of it there is: the frames left out and why, and the compute encoders of the measured frames by what stood in
+// front of them. Without timestamps nothing.
+inline std::vector<std::string> gpu_sample_lines(const char* span, const perf::GpuReport& g) {
+    std::vector<std::string> out;
+    if (g.state != perf::GpuReport::State::kOn) return out;
+    {
+        // How many frames were left out of the sums, and what was lost.
+        const auto lost = [&g](perf::GpuLoss w) { return g.lost[static_cast<size_t>(w)]; };
+        PerfLine s("gpu_samples");
+        s.word("span", span).count("every", g.every).count("frames", g.frames).count("partial", g.partial).count("flat", g.flat);
+        s.count("late", lost(perf::GpuLoss::kLate)).count("units", lost(perf::GpuLoss::kUnits));
+        s.count("slots", lost(perf::GpuLoss::kSlots)).count("unread", lost(perf::GpuLoss::kUnread));
+        out.push_back(s.text());
+    }
+    if (g.frames == 0) return out;
+    {
+        // The compute encoders of the measured frames by what stood in front of them, each a frame.
+        const auto per = [&g](uint64_t v) { return static_cast<double>(v) / static_cast<double>(g.frames); };
+        PerfLine c("gpu_compute");
+        c.word("span", span).count("frames", g.frames).num("encoders", per(g.encoders), 2).num("concurrent", per(g.concurrent), 2);
+        c.num("dispatches", per(g.dispatches), 2);
+        for (size_t i = 0; i < static_cast<size_t>(perf::GpuBefore::kCount); ++i) c.num(perf::kGpuBeforeNames[i], per(g.before[i]), 2);
+        c.num("repeats", per(g.repeats), 2);
+        out.push_back(c.text());
+    }
+    return out;
+}
+
 // The lines of the window from `a` to `b`, none when the game showed no frame in it (a pause, the app in the background).
 // `all` false: only what is worth comparing over ten minutes or half an hour.
 inline std::vector<std::string> performance_lines(const char* span, const PerfSample& a, const PerfSample& b, const PerfExtra& x,
@@ -263,9 +291,51 @@ inline std::vector<std::string> performance_lines(const char* span, const PerfSa
         l.num("joined", a_frame(p.event_joined, q.event_joined), 2).num("stood", a_frame(p.event_stood, q.event_stood), 2);
         l.num("held_ms", ms(p.event_held_ns, q.event_held_ns) / n, 2);
         l.num("barriers", a_frame(p.barriers, q.barriers)).num("wide", a_frame(p.barriers_wide, q.barriers_wide));
-        l.num("compute_joined", a_frame(p.compute_joined, q.compute_joined)).num("passes_joined", a_frame(p.passes_joined, q.passes_joined));
+        l.num("compute_joined", a_frame(p.compute_joined, q.compute_joined), 2).num("passes_joined", a_frame(p.passes_joined, q.passes_joined));
         l.num("gap_ms", timed ? x.gpu.gap_ns / m : -1, 2).num("cut_ms", timed ? x.gpu.cut_ns / m : -1, 2);
         l.num("outside_ms", timed ? x.gpu.outside_ns / m : -1, 2);
+        out.push_back(l.text());
+    }
+    if (x.gpu.state != perf::GpuReport::State::kOff) {
+        // The barriers of all frames by reason, for the run with the GPU pass check on.
+        static constexpr const char* kNames[] = {"compute", "compute_in", "finish", "start", "copy_in", "copies", "layout", "init", "host"};
+        static_assert(std::size(kNames) == std::size(decltype(p.barriers_by){}));
+        PerfLine l("gpu_barriers");
+        l.word("span", span);
+        for (size_t i = 0; i < std::size(kNames); ++i) l.num(kNames[i], a_frame(p.barriers_by[i], q.barriers_by[i]), 2);
+        l.num("spared", a_frame(p.barriers_spared, q.barriers_spared), 2);
+        out.push_back(l.text());
+    }
+    {
+        // How the passes follow one another: why the pass in front could not be gone on with, or that it could (ready).
+        static constexpr const char* kNames[] = {"apart", "other", "ready", "clears", "undefined", "dropped", "shape", "special"};
+        static_assert(std::size(kNames) == std::size(decltype(p.pass_next){}));
+        PerfLine l("gpu_joins");
+        l.word("span", span);
+        for (size_t i = 0; i < std::size(kNames); ++i) l.num(kNames[i], a_frame(p.pass_next[i], q.pass_next[i]), 2);
+        l.num("joined", a_frame(p.passes_joined, q.passes_joined), 2).num("parted", a_frame(p.passes_parted, q.passes_parted), 2);
+        l.num("empty", a_frame(p.passes_empty, q.passes_empty), 2).num("clear_only", a_frame(p.passes_cleared, q.passes_cleared), 2);
+        l.num("clear_folds", a_frame(p.passes_fold, q.passes_fold), 2);
+        out.push_back(l.text());
+    }
+    {
+        // Passes with depth alone (shadows, a depth prepass), and what their vertex functions work out for a fragment stage that
+        // is not there. Turnip leaves it out only with MACHLATOR_EMPTY_FRAGMENT=1 (trimmed=1).
+        const double verts = static_cast<double>(q.unread_verts - p.unread_verts);
+        PerfLine l("gpu_depth");
+        l.word("span", span).num("passes", a_frame(p.depth_passes, q.depth_passes), 2).num("draws", a_frame(p.depth_draws, q.depth_draws));
+        l.num("kverts", a_frame(p.depth_verts, q.depth_verts) / 1e3).num("unread_draws", a_frame(p.unread_draws, q.unread_draws));
+        l.num("unread_kverts", verts / n / 1e3);
+        l.num("unread_outputs", verts > 0 ? static_cast<double>(q.unread_outputs - p.unread_outputs) / verts : 0, 2);
+        l.word("trimmed", q.unread_trimmed ? "1" : "0");
+        out.push_back(l.text());
+    }
+    {
+        // The queue's time as check=gpu has it without timestamps, and the part of it in submissions that also wait for the
+        // swapchain image: the time that is not work is at most this.
+        PerfLine l("gpu_queue");
+        l.word("span", span).num("busy_ms", q.gpu_busy_ns > p.gpu_busy_ns ? ms(p.gpu_busy_ns, q.gpu_busy_ns) / n : -1, 2);
+        l.num("screen_ms", ms(p.gpu_screen_ns, q.gpu_screen_ns) / n, 2).num("screen_submits", a_frame(p.gpu_screen_n, q.gpu_screen_n), 2);
         out.push_back(l.text());
     }
     {
@@ -277,6 +347,14 @@ inline std::vector<std::string> performance_lines(const char* span, const PerfSa
         l.num("dropped", mib(p.att_drop_bytes, q.att_drop_bytes)).num("store_unnamed", mib(p.att_late_bytes, q.att_late_bytes));
         l.num("copies", mib(p.copy_bytes, q.copy_bytes)).word("sampled", "unsupported").word("counters", "unsupported").word("unit", "MiB");
         out.push_back(l.text());
+    }
+    {
+        // What the game named in the end for the attachments of `store_unnamed`; the rest it never named. All are stored.
+        const auto mib = [&](uint64_t from, uint64_t to) { return a_frame(from, to) / 1048576.0; };
+        PerfLine l("gpu_stores");
+        l.word("span", span).word("basis", "attachments").num("unnamed", mib(p.att_late_bytes, q.att_late_bytes));
+        l.num("kept", mib(p.att_late_kept_bytes, q.att_late_kept_bytes)).num("dropped", mib(p.att_late_drop_bytes, q.att_late_drop_bytes));
+        out.push_back(l.word("unit", "MiB").text());
     }
     {
         // Window deltas, unlike check=cache. Sampler creation is a run total: most happens at load.
@@ -293,6 +371,17 @@ inline std::vector<std::string> performance_lines(const char* span, const PerfSa
         l.word("span", span).num("limit_ms", w.limit_ms, 2).num("gpu_wait_ms", w.gpu_wait_ms, 2);
         l.num("image_wait_ms", w.image_wait_ms, 2).num("late_start_ms", ms(p.late_start_ns, q.late_start_ns) / n, 2);
         l.num("even_pct", game.near_median_pct, 0).num("out_even_pct", shown.frames ? shown.near_median_pct : -1, 0);
+        out.push_back(l.text());
+    }
+    if (q.fps_limit == 60) {
+        // Reuse the histogram of real game commits. A thermal hold can come and go within one window.
+        const bool capped = p.thermal_cap_fps || q.thermal_cap_fps || q.last_thermal_ns > p.now_ns;
+        const bool changed = p.fps_limit != q.fps_limit || q.limit_changes != p.limit_changes;
+        PerfLine l("frame_budget");
+        l.word("span", span).count("target", q.fps_limit).count("frames", game.frames);
+        l.count("ge25", game.ge25).count("ge50", game.ge50).count("ge100", game.ge100);
+        l.count("wake1", q.late_wakes - p.late_wakes).count("capped", capped).count("changed", changed);
+        l.count("generated", (q.generated_by_game - p.generated_by_game) + (q.generated_by_runtime - p.generated_by_runtime));
         out.push_back(l.text());
     }
     {

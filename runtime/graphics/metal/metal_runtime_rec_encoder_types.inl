@@ -209,6 +209,13 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     // recorded in this pass, reported with its timing as "{d=<draws> v=<vertices>}".
     uint32_t prof_draws = 0;
     uint64_t prof_verts = 0;
+    // pass_count: the pass; outputs of the current vertex function that nobody reads, and the two counts when it was set; bytes
+    // of the attachments (by colour, then depth) whose store action is not named yet.
+    pass_facts::Pass facts;
+    uint8_t unread_outputs = 0;
+    uint32_t unread_from_draws = 0;
+    uint64_t unread_from_verts = 0;
+    uint64_t late_bytes[kMaxColorAttachments + 1]{};
     // Instances of the direct draws and the number of indirect draws (gbuf_log, 0.4.45).
     uint64_t prof_inst = 0;
     uint32_t prof_indirect = 0;

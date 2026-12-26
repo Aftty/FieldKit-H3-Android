@@ -778,7 +778,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             b->cmd_buf = cb;
             if (cb) {
                 RecGuard rg(cb);
-                flush_compute_writes_locked(cb);  // a compute encoder that was never ended
+                // A compute encoder that was never ended; and the barrier an ended one owes, though its first copy would record it.
+                if (!spare_barriers() || !cb->cmd.owes) flush_compute_writes_locked(cb);
                 ++cb->enc_since_rp;               // render pass statistics
                 gpu_pass::copies_begin(cb);
             }
@@ -2314,10 +2315,14 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(cls_parallel_enc, "setColorStoreAction:atIndex:",
         reinterpret_cast<objc::IMP>(+[](ParallelRenderEnc* pe, objc::SEL, uint64_t sa, uint64_t idx) {
             if (pe) msaa_resolve::set_action(pe->root_enc, idx, sa);
+            if (pe && idx < kMaxColorAttachments) pass_bytes::named(pe->root_enc, idx, sa);
             note_late_store_action("color", sa, idx);
         }));
     objc::register_method(cls_parallel_enc, "setDepthStoreAction:",
-        reinterpret_cast<objc::IMP>(+[](ParallelRenderEnc*, objc::SEL, uint64_t sa) { note_late_store_action("depth", sa, 0); }));
+        reinterpret_cast<objc::IMP>(+[](ParallelRenderEnc* pe, objc::SEL, uint64_t sa) {
+            if (pe) pass_bytes::named(pe->root_enc, kMaxColorAttachments, sa);
+            note_late_store_action("depth", sa, 0);
+        }));
     objc::register_method(cls_parallel_enc, "setStencilStoreAction:",
         reinterpret_cast<objc::IMP>(+[](ParallelRenderEnc*, objc::SEL, uint64_t sa) { note_late_store_action("stencil", sa, 0); }));
     objc::register_method(cls_parallel_enc, "pushDebugGroup:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
@@ -3993,10 +3998,14 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_render_enc, "setColorStoreAction:atIndex:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t sa, uint64_t idx) {
             msaa_resolve::set_action(enc, idx, sa);
+            if (idx < kMaxColorAttachments) pass_bytes::named(enc, idx, sa);
             note_late_store_action("color", sa, idx);
         }));
     objc::register_method(g_cls_render_enc, "setDepthStoreAction:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, uint64_t sa) { note_late_store_action("depth", sa, 0); }));
+        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t sa) {
+            pass_bytes::named(enc, kMaxColorAttachments, sa);
+            note_late_store_action("depth", sa, 0);
+        }));
     objc::register_method(g_cls_render_enc, "setStencilStoreAction:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, uint64_t sa) { note_late_store_action("stencil", sa, 0); }));
     objc::register_method(g_cls_render_enc, "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",

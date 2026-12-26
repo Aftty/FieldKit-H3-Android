@@ -1,47 +1,65 @@
 package kr.fieldkit.h3.mac
 
 import java.io.File
-import java.io.RandomAccessFile
+import java.io.InputStream
 
-/** Keep only numeric fields from runtime events. Never copy an entire log line. */
+/** Rebuild a bounded report from known counters and literals. Never copy a raw log line. */
 object SessionSummary {
-    private val number = Regex("""[0-9]{1,9}(?:\.[0-9]{1,4})?""")
-    fun format(lines: Sequence<String>): String {
-        val result=linkedMapOf<String,String>()
-        for(line in lines) {
-            val event=line.substringAfter("FKH3 stage=","")
-            if(event.isEmpty() || event.length>1024) continue
-            val fields=event.split(' ').associate { it.substringBefore('=') to it.substringAfter('=') }
-            fun value(key:String)=fields[key]?.takeIf(number::matches) ?: "—"
-            when(event.substringBefore(" span=").substringBefore(" unit=")) {
-                "performance check=frame" -> if(fields["span"]=="30s") result["frame"]=
-                    "Last 30 seconds\nRender ${value("fps")} FPS  ·  Output ${value("out_fps")} FPS\n1% low ${value("low1_fps")} FPS  ·  P95 ${value("p95_ms")} ms"
-                "performance check=gpu" -> if(fields["span"]=="30s") result["gpu"]=
-                    "GPU queue estimate  ${value("busy_pct")}%  ·  ${value("busy_ms")} ms"
-                "performance check=thermal" -> if(fields["span"]=="30s" && fields["cap"]!="off") result["cap"]="Thermal limit  ${value("cap")} FPS"
-                    else if(fields["span"]=="30s") result.remove("cap")
-                "performance check=gpu_pass" -> if(fields["span"]=="30s") {
-                    val top=fields["top"]?.toIntOrNull()
-                    if(top==null && fields["part"]==null) {
-                        result.keys.removeAll { it.startsWith("pass") }
-                        result["pass"]=if(fields["basis"]=="unsupported") "GPU timing unsupported" else "GPU pass estimates"
-                    } else if(top!=null && top in 1..8) {
-                        val kind=fields["class"]?.takeIf { it in setOf("shadow","depth","gbuffer","scene","screen","post","ui","compute","post_compute","copy","upscale","present","between") } ?: continue
-                        result["pass$top"]="$top. $kind  ${value("ms")} ms"
-                    }
+    data class Report(val text: String, val gpu: String, val applied: String? = null)
+    private val number = Regex("[0-9]{1,9}")
+    private const val maxLine = 2048
+
+    fun format(lines: Sequence<String>): String = collect(lines).text
+
+    fun collect(lines: Sequence<String>): Report {
+        val perf = FieldPerformance()
+        val other = linkedMapOf<String, String>()
+        var applied: GpuTrial? = null
+        for (line in lines) {
+            val event = line.substringAfter("FKH3 stage=", "").trimEnd()
+            if (event.isEmpty() || event.length > maxLine) continue
+            when {
+                event.startsWith("performance check=gpu_options ") -> {
+                    if (applied == null) applied = GpuTrial.entries.firstOrNull { it.record() == "FKH3 stage=$event" }
                 }
-                "memory check=residency" -> result["memory"]="Peak GPU allocation  ${value("run_gpu")} MiB\nMinimum free RAM  ${value("run_available_min")} MiB"
+                event.startsWith("performance check=adaptive ") ->
+                    FieldAdaptive.parse("FKH3 stage=$event")?.let { other["adaptive"] = it.label() }
+                event.startsWith("performance check=") -> perf.accept(event.removePrefix("performance check="))
+                event.startsWith("memory check=residency unit=MiB ") -> {
+                    val fields = event.split(' ').associate { it.substringBefore('=') to it.substringAfter('=') }
+                    fun value(key: String) = fields[key]?.takeIf(number::matches) ?: "—"
+                    other["memory"] = str(R.string.fk_memory_summary, value("run_gpu"), value("run_available_min"))
+                }
             }
         }
-        return result.values.joinToString("\n\n").ifEmpty { "No performance samples yet." }
+        val text = (perf.summary(applied == GpuTrial.TIMING) + other.values).joinToString("\n\n")
+        return Report(text.ifEmpty { str(R.string.fk_no_performance_samples_yet) }, perf.copy(), applied?.description())
     }
 
-    fun read(file:File)=runCatching {
-        RandomAccessFile(file,"r").use { log ->
-            val tail=ByteArray(minOf(log.length(),2097152L).toInt())
-            log.seek(log.length()-tail.size)
-            log.readFully(tail)
-            format(tail.decodeToString().lineSequence())
+    // Native logs can exceed several MiB between samples. Stream a snapshot on the worker thread,
+    // skipping oversized lines in full rather than parsing a prefix that may have been cut off.
+    private fun lines(input: InputStream, length: Long) = sequence {
+        val buffer = ByteArray(65536)
+        val line = ByteArray(maxLine)
+        var used = 0
+        var left = length
+        while (left > 0) {
+            val count = input.read(buffer, 0, minOf(left,buffer.size.toLong()).toInt())
+            if (count <= 0) break
+            left -= count
+            for (i in 0 until count) {
+                val byte = buffer[i]
+                if (byte == 10.toByte()) {
+                    if (used in 1..maxLine) yield(line.decodeToString(0, used))
+                    used = 0
+                } else if (used < maxLine) line[used++] = byte
+                else used = maxLine + 1
+            }
         }
-    }.getOrDefault("No session data available.")
+        if (used in 1..maxLine) yield(line.decodeToString(0, used))
+    }
+
+    fun read(file: File) = runCatching {
+        file.inputStream().use { collect(lines(it, it.channel.size())) }
+    }.getOrDefault(Report(str(R.string.fk_no_session_data_available), ""))
 }

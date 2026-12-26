@@ -59,6 +59,7 @@ class OverlayFacts(
     /** Follows the aspect ratio chosen while the game runs (GameActivity.applyAspect). */
     var renderWidth: Int = 0,
     var renderHeight: Int = 0,
+    val initialHeight: Int = 0,
     /** The shape the game was started with (ScreenShape): what "full screen" off goes back to. */
     val launchedAspect: Int = ScreenShape.RATIO_16_9,
     /** The Vulkan driver's library name, "" = the system driver. */
@@ -119,6 +120,7 @@ object OverlayModel {
         // The generator of the game's MetalFX frame generation: only a game that has it.
         OverlayItem("game_fg", P, shown = { it.mfxFrameGen }),
         OverlayItem("fps_limit", P),
+        OverlayItem("adaptive", P, shown = { !it.warmupRun && FieldAdaptive.floors(it.initialHeight).size > 1 }),
         // The refresh rate the game is told: read by the game once, at its start.
         OverlayItem("screen_rate", P, OverlayApply.NEXT_START),
         // Full screen, at once in every game: the runtime fills the screen with the picture of one that does not follow.

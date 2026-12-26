@@ -383,8 +383,10 @@ enum StatId : unsigned {
     kStOwedKept,      // keep_owed took an owed object out of its pool's reach: never released by it (issue 28)
     kStCount
 };
+// Count each allocation once, including a reused NSAutoreleasePool. Derive the live
+// count when reporting so allocating does not also update a second atomic counter.
 struct ClassStats {
-    std::atomic<int64_t> live{0};
+    std::atomic<uint64_t> freed{0};
     std::atomic<uint64_t> created{0};
     std::atomic<uint64_t> ignored{0};
 };
@@ -481,7 +483,6 @@ ClassStats* class_stats(const ObjcClass* cls) {
 void count_object_created(ObjcClass* cls) {
     if (!legacy()) {
         if (ClassStats* cs = class_stats(cls)) {
-            cs->live.fetch_add(1, std::memory_order_relaxed);
             cs->created.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -492,7 +493,7 @@ void count_object_created(ObjcClass* cls) {
 void count_object_freed(ObjcClass* cls) {
     if (!legacy()) {
         if (ClassStats* cs = class_stats(cls)) {
-            cs->live.fetch_sub(1, std::memory_order_relaxed);
+            cs->freed.fetch_add(1, std::memory_order_relaxed);
             return;
         }
     }
@@ -890,8 +891,9 @@ void set_arc_program(bool on) {
 }
 bool arc_program() { return g_arc_program.load(std::memory_order_relaxed); }
 
-ObjcObject* alloc_object(ObjcClass* cls, size_t size_bytes) {
-    cls = normalize_class(cls);  // raw guest class -> host class (lock-free on the new paths)
+namespace {
+// +alloc and +new already mapped the guest class to check for custom allocators.
+ObjcObject* alloc_normalized(ObjcClass* cls, size_t size_bytes) {
     size_t cls_sz = cls ? cls->instance_size : sizeof(ObjcObject);
     if (cls_sz > 64ULL * 1024 * 1024) {
         MLR_LOGE(kTag, "Suspicious instance_size=%zu for class %p (%s), clamping",
@@ -917,6 +919,15 @@ ObjcObject* alloc_object(ObjcClass* cls, size_t size_bytes) {
     // objc4 runs the constructors at every allocation; only the destruction side follows the life cycle switch.
     if (cls && cls->cxx_construct_in_chain) run_cxx_constructors(obj, cls);
     return obj;
+}
+
+ObjcObject* alloc_instance(ObjcClass* norm) {
+    return alloc_normalized(norm, norm ? norm->instance_size : sizeof(ObjcObject));
+}
+}  // namespace
+
+ObjcObject* alloc_object(ObjcClass* cls, size_t size_bytes) {
+    return alloc_normalized(normalize_class(cls), size_bytes);
 }
 
 namespace {
@@ -1792,8 +1803,7 @@ void log_object_stats(double secs, uint64_t frames) {
     // Per-thread class counters (new paths) summed by stats_index; the shared atomics of the class (legacy paths, or
     // a class without an index) are added below, so a switch of the paths at any time keeps the totals right.
     struct ClassSum {
-        int64_t live = 0;
-        uint64_t created = 0, ignored = 0;
+        uint64_t freed = 0, created = 0, ignored = 0;
     };
     const uint32_t n_indices = std::min(g_next_stats_index.load(std::memory_order_relaxed),
                                         kClassStatsChunk * kClassStatsChunks);
@@ -1804,7 +1814,7 @@ void log_object_stats(double secs, uint64_t frames) {
             if (!chunk) continue;
             for (uint32_t j = 0; j < kClassStatsChunk && c * kClassStatsChunk + j < n_indices; ++j) {
                 ClassSum& sum = sums[c * kClassStatsChunk + j];
-                sum.live += chunk->c[j].live.load(std::memory_order_relaxed);
+                sum.freed += chunk->c[j].freed.load(std::memory_order_relaxed);
                 sum.created += chunk->c[j].created.load(std::memory_order_relaxed);
                 sum.ignored += chunk->c[j].ignored.load(std::memory_order_relaxed);
             }
@@ -1816,7 +1826,9 @@ void log_object_stats(double secs, uint64_t frames) {
         std::lock_guard lock(g_objc_mtx);
         for (const auto& [name, cls] : g_classes) {
             const ClassSum per_thread = cls->stats_index < n_indices ? sums[cls->stats_index] : ClassSum{};
-            const int64_t live = cls->live.load(std::memory_order_relaxed) + per_thread.live;
+            // A shared allocation may be freed on a per-thread path (and vice versa).
+            const int64_t delta = static_cast<int64_t>(per_thread.created - per_thread.freed);
+            const int64_t live = cls->live.load(std::memory_order_relaxed) + delta;
             const uint64_t created = cls->created.load(std::memory_order_relaxed) + per_thread.created;
             const uint64_t ignored = cls->autorelease_ignored.load(std::memory_order_relaxed) + per_thread.ignored;
             auto& prev = s_prev[cls];
@@ -2416,8 +2428,7 @@ bool conforms_uncached(const ObjcClass* cls, std::string_view name) {
 // Base NSObject methods
 // NSObject +allocWithZone: (the zone is ignored, as in objc4).
 ObjcObject* ns_alloc_with_zone(ObjcClass* cls, SEL, void*) {
-    ObjcClass* norm = normalize_class(cls);
-    return alloc_object(norm, norm ? norm->instance_size : sizeof(ObjcObject));
+    return alloc_instance(normalize_class(cls));
 }
 // NSObject +alloc: with the object life cycle on, a game class that overrides +allocWithZone: gets it (objc4
 // _objc_rootAlloc -> [cls allocWithZone:nil] for a class with custom AWZ). A class of add_game_memory_root always does.
@@ -2427,7 +2438,7 @@ ObjcObject* ns_alloc(ObjcClass* cls, SEL) {
         static const SEL s_awz = register_selector("allocWithZone:");
         return static_cast<ObjcObject*>(mlr_objc_msgSend(cls, s_awz, nullptr));
     }
-    return ns_alloc_with_zone(cls, nullptr, nullptr);
+    return alloc_instance(norm);
 }
 // objc_alloc / objc_opt_new: a game class with its own +alloc gets the message (objc4 callAlloc with custom AWZ).
 bool sends_alloc(ObjcClass* norm) {
@@ -2438,11 +2449,11 @@ ObjcObject* ns_init(ObjcObject* self, SEL) { return self; }
 // +new is +alloc then -init sent to the instance: a class's own -init (MTLRenderPassDescriptor's makes its attachment
 // objects) must run. Calling NSObject's -init directly left such instances half-built (Lies of P's render pass pool
 // makes its descriptors with +new: -colorAttachments was nil and the first render pass crashed).
-ObjcObject* ns_new(ObjcClass* cls, SEL s) {
+ObjcObject* ns_new(ObjcClass* cls, SEL) {
     static const SEL s_init = register_selector("init");
     static const SEL s_alloc = register_selector("alloc");
     ObjcClass* norm = normalize_class(cls);
-    void* obj = sends_alloc(norm) ? mlr_objc_msgSend(cls, s_alloc) : ns_alloc(cls, s);
+    void* obj = sends_alloc(norm) ? mlr_objc_msgSend(cls, s_alloc) : alloc_instance(norm);
     return static_cast<ObjcObject*>(mlr_objc_msgSend(obj, s_init));
 }
 ObjcObject* ns_retain(ObjcObject* self, SEL) { retain_object(self); return self; }
@@ -2557,7 +2568,7 @@ void* rt_objc_alloc(ObjcClass* cls) {
         static const SEL s_alloc = register_selector("alloc");
         return mlr_objc_msgSend(cls, s_alloc);
     }
-    return alloc_object(norm, norm ? norm->instance_size : sizeof(ObjcObject));
+    return alloc_instance(norm);
 }
 void* rt_objc_alloc_init(ObjcClass* cls) {
     static const SEL s_init = register_selector("init");

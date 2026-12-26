@@ -335,6 +335,7 @@ class GameHud(private val ctx: Context) {
 
     private val values = java.util.EnumMap<HudItem, CharSequence>(HudItem::class.java)
     private val briefs = java.util.EnumMap<HudItem, CharSequence>(HudItem::class.java)
+    private val rows = HudRows { shows(it) && (!it.optional || it in values) }
     /** Rows whose figures are not on screen yet. */
     private val stale = java.util.EnumSet.allOf(HudGroup::class.java)
 
@@ -348,8 +349,9 @@ class GameHud(private val ctx: Context) {
     fun put(item: HudItem, value: CharSequence?, brief: CharSequence? = value) {
         if (value != null && value !is Spanned && value == values[item]) return
         if (value == null && item !in values) return
+        if (value == null || item !in values) rows.presenceChanged(item)
         if (value == null) { values.remove(item); briefs.remove(item) } else { values[item] = value; briefs[item] = brief }
-        stale.add(HudGroup.of(item))
+        if (shows(item)) stale.add(HudGroup.of(item))
     }
 
     private fun label(l: HudLabel): String = when (l) {
@@ -364,7 +366,7 @@ class GameHud(private val ctx: Context) {
 
     /** The figures of [g] added to [sb]; false when it has none. The blanks inside a run do not break. */
     private fun add(g: HudGroup, sb: SpannableStringBuilder, line: Boolean): Boolean {
-        val runs = g.shown { shows(it) && (!it.optional || it in values) }
+        val runs = rows.get(g)
         for ((i, run) in runs.withIndex()) {
             if (i > 0) sb.append(if (line) "\u00A0 " else "   ")
             val name = label(run.first)
@@ -391,7 +393,8 @@ class GameHud(private val ctx: Context) {
         if (stale.isEmpty()) return
         if (look.line && !look.log) {
             val sb = SpannableStringBuilder()
-            for (g in HudGroup.values()) {
+            for (g in HudGroup.entries) {
+                if (rows.get(g).isEmpty()) continue
                 val before = sb.length
                 if (before > 0) {
                     sb.append("\u00A0\u00A0·\u00A0 ")
@@ -452,7 +455,10 @@ class GameHud(private val ctx: Context) {
     fun apply(to: HudLook) {
         val moved = to.x != look.x || to.y != look.y
         if (to.log != look.log) root.layoutParams = placeParams(to.log)
-        if (to.on != look.on || to.line != look.line || to.items != look.items || to.log != look.log) stale.addAll(HudGroup.values())
+        if (to.on != look.on || to.line != look.line || to.items != look.items || to.log != look.log) {
+            rows.reset()
+            stale.addAll(HudGroup.entries)
+        }
         val sized = stale.isNotEmpty() || to.scale != look.scale || to.pipelines != look.pipelines
         look = to
         val always = warning.visibility == View.VISIBLE || message.visibility == View.VISIBLE

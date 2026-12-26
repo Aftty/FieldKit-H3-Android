@@ -234,10 +234,17 @@ uint32_t vk_color_format_numeric_kind(VkFormat f) {
 // MACHLATOR_EMPTY_FRAGMENT=1: the fragment stage of a depth-only pipeline whose game gave it none, or one that writes only
 // colours, is an empty function, so that Turnip drops what the vertex function puts out for it (metal_runtime_empty_fragment.hpp).
 // False: the pipeline goes without the stage, as it does unless asked for.
+bool empty_fragment_on() {
+    static const bool s_on = [] {
+        const char* e = std::getenv("MACHLATOR_EMPTY_FRAGMENT");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    return s_on;
+}
 bool empty_fragment_stage(VkPipelineShaderStageCreateInfo& stage) {
     static const VkShaderModule s_module = [] {
         VkShaderModule m = VK_NULL_HANDLE;
-        if (const char* e = std::getenv("MACHLATOR_EMPTY_FRAGMENT"); e && std::strcmp(e, "1") == 0) {
+        if (empty_fragment_on()) {
             VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             smci.codeSize = sizeof(kEmptyFragment);
             smci.pCode = kEmptyFragment;

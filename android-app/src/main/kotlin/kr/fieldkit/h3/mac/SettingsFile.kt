@@ -25,11 +25,9 @@ object SettingsFile {
         val tmp = File(target.parentFile, target.name + ".tmp")
         return try {
             java.io.FileOutputStream(tmp).use { p.store(it, "FieldKit H3 settings"); it.fd.sync() }
-            if (!tmp.renameTo(target)) {
-                target.delete()
-                tmp.renameTo(target)
-            }
-            true
+            // Rename within this directory replaces the file atomically on Android.
+            // A failed rename must preserve the last good settings and report failure.
+            tmp.renameTo(target).also { ok -> if (!ok) tmp.delete() }
         } catch (_: Exception) {
             tmp.delete()
             false

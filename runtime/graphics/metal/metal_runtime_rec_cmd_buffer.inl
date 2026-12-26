@@ -109,6 +109,7 @@ void* queue_command_buffer(MlrMTLCommandQueue* queue, objc::SEL) {
                        (g_present_count.load(std::memory_order_relaxed) % kProfileEvery) == 0;
         gpu_pass::on_new(cb);
         breadcrumb(cb, cb->cmd, "command buffer start");  // GPU timing reference point
+        note_behind_all(cb);
 
         // render_done_sem is created lazily in cb_commit only when cb->pending_present != nullptr.
         cb->fence = acquire_fence(dev);

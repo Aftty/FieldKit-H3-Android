@@ -53,7 +53,7 @@ constexpr const char* kExSiteNames[kExSiteCount] = {
 
 // Counters of the hot recording paths. The barrier and threadgroup ranges are indexed by BarrierSite and
 // cs_tg_stats::Bucket (static_asserts there).
-constexpr uint32_t kHotBarrierSites = 8;
+constexpr uint32_t kHotBarrierSites = 9;
 constexpr uint32_t kHotTgBuckets = 9;
 enum HotStat : uint32_t {
     kHotStageArgsUploads = 0,  // StageArgs tables copied to the args ring ("StageArgs tables")
@@ -83,6 +83,7 @@ enum HotStat : uint32_t {
     kHotUboBindings,           // bindings they carried
     kHotUboSkipped,            // draws whose UBO bindings equal the encoder's last push: nothing pushed
     kHotCcEncodersJoined,      // compute encoders that went on where the one before ended (metal_runtime_compute_run.hpp)
+    kHotBarriersSpared,        // MACHLATOR_SPARE_BARRIERS=1: wide barriers left out or narrowed, nothing stood in front of them
     kHotPcSent,                // draw / dispatch push constants sent (push_shared_constants_locked)
     kHotPcSkipped,             // ... left out: the command buffer holds the same bytes already
     kHotRbufBinds,             // render-stage buffer binds with a read-only view word ("Read-only buffer views")

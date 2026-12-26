@@ -318,6 +318,23 @@ object PadButtons {
     private val h3Names = mapOf(A to "Cover", B to "Vault", X to "Use", Y to "Swap",
         LB to "Run", RB to "Instinct", LT to "Aim", RT to "Fire", L3 to "L stick", R3 to "Crouch",
         OPTIONS to "Options", MENU to "Menu", UP to "Up", DOWN to "Down", LEFT to "Left", RIGHT to "Right")
+    private val localizedNames = mapOf(
+        A to R.string.fk_pad_a,
+        B to R.string.fk_pad_b,
+        X to R.string.fk_pad_x,
+        Y to R.string.fk_pad_y,
+        LB to R.string.fk_pad_lb,
+        RB to R.string.fk_pad_rb,
+        LT to R.string.fk_pad_lt,
+        RT to R.string.fk_pad_rt,
+        L3 to R.string.fk_pad_l3,
+        R3 to R.string.fk_pad_r3,
+        OPTIONS to R.string.fk_pad_options,
+        MENU to R.string.fk_pad_menu,
+        UP to R.string.fk_pad_up,
+        DOWN to R.string.fk_pad_down,
+        LEFT to R.string.fk_pad_left,
+        RIGHT to R.string.fk_pad_right)
     private val oldStock = mapOf(
         A to "\uc5c4\ud3d0",
         B to "\ub118\uae30",
@@ -341,9 +358,9 @@ object PadButtons {
     fun actionName(code: Int, label: String = "", oldKey: String = ""): String {
         // Old templates stored the then-current key as a subtitle. Only use that pair
         // to identify a stock name. It must never determine the key or the icon.
-        if (label == oldStock[code] && oldKey == name(code)) return h3Names[code].orEmpty()
+        if (label == oldStock[code] && oldKey == name(code)) return localizedNames[code]?.let { str(it) }.orEmpty()
         if (label.isNotBlank() && label !in keys && label != oldNames[oldKey]) return label
-        return h3Names[code].orEmpty()
+        return localizedNames[code]?.let { str(it) }.orEmpty()
     }
 
     /** What a button is called in the layouts' files, whatever the game. */

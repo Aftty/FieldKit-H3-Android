@@ -66,6 +66,19 @@ enum class HudGroup(vararg val runs: HudRun) {
         runs.map { it.label to it.items.filter(there) }.filter { it.second.isNotEmpty() }
 
     companion object {
-        fun of(item: HudItem): HudGroup = values().first { g -> g.runs.any { item in it.items } }
+        private val byItem = Array(HudItem.entries.size) { i ->
+            entries.first { g -> g.runs.any { HudItem.entries[i] in it.items } }
+        }
+        fun of(item: HudItem): HudGroup = byItem[item.ordinal]
     }
+}
+
+/** Group membership is stable while the numbers change. UI thread only. */
+internal class HudRows(private val visible: (HudItem) -> Boolean) {
+    private val rows = java.util.EnumMap<HudGroup, List<Pair<HudLabel, List<HudItem>>>>(HudGroup::class.java)
+    fun get(group: HudGroup) = rows.getOrPut(group) { group.shown(visible) }
+    fun presenceChanged(item: HudItem) {
+        if (item.optional) rows.remove(HudGroup.of(item))
+    }
+    fun reset() = rows.clear()
 }

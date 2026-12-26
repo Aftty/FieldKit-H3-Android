@@ -16,11 +16,11 @@ object FieldCheck {
     data class Difference(val path: String, val expected: Long, val found: Long?) {
         fun describe(): String {
             val actual = when (found) {
-                null -> "Missing or unreadable"
-                0L -> "Empty file"
+                null -> str(R.string.fk_missing_or_unreadable)
+                0L -> str(R.string.fk_empty_file)
                 else -> "%,d B".format(Locale.US, found)
             }
-            return "$path\n$actual  /  Reference %,d B".format(Locale.US, expected)
+            return str(R.string.fk_reference, path, actual, "%,d".format(Locale.US, expected))
         }
     }
 
@@ -28,11 +28,11 @@ object FieldCheck {
                       val appId: String, val total: Int, val packages: Int) {
         val missing = differences.filter { it.found == null || it.found == 0L }.map { it.path.substringAfterLast('/') }
         val changed = differences.filter { (it.found ?: 0L) > 0L }.map { it.path.substringAfterLast('/') }
-        fun counts() = "Files $files/$total  ·  RPKG $rpkg/$packages  ·  %.2f GiB".format(Locale.US, bytes/1073741824.0)
+        fun counts() = str(R.string.fk_counts, files, total, rpkg, packages, "%.2f".format(Locale.US, bytes/1073741824.0))
         fun report() = differences.joinToString("\n\n") { it.describe() }
         fun error(): String? = when {
-            missing.isNotEmpty() -> "Missing, empty or unreadable files · ${missing.size}\n" + missing.take(3).joinToString(", ")
-            appId != ID -> "Check that Contents/Resources/steam_appid.txt contains $ID."
+            missing.isNotEmpty() -> str(R.string.fk_missing_empty_or_unreadable_files_n, missing.size) + missing.take(3).joinToString(", ")
+            appId != ID -> str(R.string.fk_check_that_contents_resources_steam_appid, ID)
             else -> null
         }
     }
@@ -88,15 +88,15 @@ object FieldCheck {
     }
 
     fun inspectBundle(app: File): MacBundle {
-        val bundle = MacBundles.inspect(app) ?: error("Cannot read Contents/Info.plist.")
-        require(bundle.bundleId == "dk.ioi.ios.hitman") { "Select the macOS version of HITMAN World of Assassination." }
+        val bundle = MacBundles.inspect(app) ?: error(str(R.string.fk_cannot_read_contents_info_plist))
+        require(bundle.bundleId == "dk.ioi.ios.hitman") { str(R.string.fk_select_the_macos_version_of_hitman) }
         val exe = bundle.executable
         require(exe != null && exe.name == "Hitman WOA" && bundle.arch.hasArm64 &&
-                MachO.arm64FileType(exe) == MachO.MH_EXECUTE) { "Check the ARM64 executable in MacOS/Hitman WOA." }
+                MachO.arm64FileType(exe) == MachO.MH_EXECUTE) { str(R.string.fk_check_the_arm64_executable_in_macos) }
         require(MachO.arm64FileType(File(app,"Contents/MacOS/libsteam_api.dylib")) == DYLIB) {
-            "Check the ARM64 library in MacOS/libsteam_api.dylib."
+            str(R.string.fk_check_the_arm64_library_in_macos)
         }
-        require(bundle.problem == null) { "Check the macOS game bundle." }
+        require(bundle.problem == null) { str(R.string.fk_check_the_macos_game_bundle) }
         return bundle
     }
 }

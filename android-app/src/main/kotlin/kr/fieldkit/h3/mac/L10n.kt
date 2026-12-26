@@ -8,17 +8,26 @@ import java.util.Locale
 
 /** Interface language for the launcher and the in-game panel. */
 object L10n {
-    const val language = "en"
+    private const val KEY = "app_language"
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("fieldkit", Context.MODE_PRIVATE)
+    fun choice(ctx: Context) = FieldLanguage.read(prefs(ctx).getString(KEY, null))
+    fun select(ctx: Context, choice: FieldLanguage) {
+        prefs(ctx).edit().putString(KEY, choice.name).apply()
+        load(ctx)
+    }
+
     const val russian = false
     const val ukrainian = false
-    private lateinit var english: Resources
+    @Volatile private lateinit var localized: Resources
+    val language get() = localized.configuration.locales[0].language
     fun attach(ctx: Context) = load(ctx)
     fun load(ctx: Context) {
         val config = Configuration(ctx.resources.configuration)
-        config.setLocales(LocaleList(Locale.ENGLISH))
-        english = ctx.createConfigurationContext(config).resources
+        val lang = choice(ctx).resolve(config.locales[0].language)
+        config.setLocales(LocaleList(if (lang == "ko") Locale.KOREAN else Locale.ENGLISH))
+        localized = ctx.createConfigurationContext(config).resources
     }
-    fun resources() = english
+    fun resources() = localized
 }
 
 fun str(id: Int): String = L10n.resources().getString(id)

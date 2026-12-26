@@ -417,7 +417,10 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
 
     // ---------------------------------------------------------------- touches of the game
 
-    private fun controlTouch(ev: MotionEvent) {
+    private var pointerIds = IntArray(10)
+
+    private fun controlTouch(ev: MotionEvent): Boolean {
+        var redraw = true
         // Same monotonic time base as the ticker, unaffected by delays in the UI queue.
         val now = ev.eventTime
         followGameCursor()
@@ -430,7 +433,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
                 // frame: a look or stick move reaches the game up to a frame sooner (until the last finger is up).
                 requestUnbufferedDispatch(ev)
                 // A first finger: nothing can still be held by an earlier one whose "up" never came.
-                engine.syncPointers(IntArray(0), now)
+                engine.syncPointers(pointerIds, now, 0)
                 engine.pointerDown(ev.getPointerId(0), ev.x, ev.y, now)
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
@@ -438,15 +441,21 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
                 engine.pointerDown(ev.getPointerId(i), ev.getX(i), ev.getY(i), now)
             }
             MotionEvent.ACTION_MOVE -> {
-                engine.syncPointers(IntArray(ev.pointerCount) { ev.getPointerId(it) }, now)
-                for (i in 0 until ev.pointerCount) engine.pointerMove(ev.getPointerId(i), ev.getX(i), ev.getY(i), now)
+                val count = ev.pointerCount
+                if (count > pointerIds.size) pointerIds = IntArray(count)
+                for (i in 0 until count) pointerIds[i] = ev.getPointerId(i)
+                redraw = engine.syncPointers(pointerIds, now, count)
+                // Dispatch every finger even if an earlier one already requested a redraw.
+                for (i in 0 until count) {
+                    if (engine.pointerMove(pointerIds[i], ev.getX(i), ev.getY(i), now)) redraw = true
+                }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val i = ev.actionIndex
                 // Android can reject a single palm while the other finger is still steering.
                 engine.pointerUp(ev.getPointerId(i), ev.getX(i), ev.getY(i), now,
                     cancelled = (ev.flags and MotionEvent.FLAG_CANCELED) != 0)
-                if (ev.actionMasked == MotionEvent.ACTION_UP) engine.syncPointers(IntArray(0), now)
+                if (ev.actionMasked == MotionEvent.ACTION_UP) engine.syncPointers(pointerIds, now, 0)
             }
             MotionEvent.ACTION_CANCEL -> engine.reset()
         }
@@ -456,6 +465,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
         }
         updatePointer()
         schedule()
+        return redraw
     }
 
     /** Neutral state to the game: keys, buttons, latches and sticks released. */
@@ -834,10 +844,10 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
             editTouch(ev)
             return true
         }
-        controlTouch(ev)
-        // The countdown to the fade starts when the last finger leaves.
-        wake()
-        invalidate()
+        val redraw = controlTouch(ev)
+        // A moving finger already cancelled the fade on DOWN. Avoid walking the UI queue per move.
+        if (ev.actionMasked != MotionEvent.ACTION_MOVE || faded || engine.pointerCount == 0) wake()
+        if (redraw) invalidate()
         return true
     }
 

@@ -4,27 +4,29 @@ import java.io.File
 
 /** Small, process-independent checkpoint. Never persist native log lines, paths or credentials. */
 class FieldRun(private val file: File, private val started: Long, private val pid: Int) {
-    enum class Stage(val label: String) {
-        REQUEST("Launch requested"),
-        PROCESS("Game process started"),
-        STEAM("Connecting to Steam"),
-        RETRY("Steam connection failed"),
-        CANCEL("Steam sign-in cancelled"),
-        STEAM_STOP("Stopped after Steam sign-in failed"),
-        CONNECTED("Steam host connected"),
-        LAN_FAILED("Remote connection failed"),
-        NATIVE("Runtime started"),
-        FRAME("First frame drawn"),
-        QUIT("Exit requested"),
-        RETURNED("Runtime returned")
+    enum class Stage(private val labelId: Int) {
+        REQUEST(R.string.fk_launch_requested),
+        PROCESS(R.string.fk_game_process_started),
+        STEAM(R.string.fk_connecting_to_steam),
+        RETRY(R.string.fk_steam_connection_failed),
+        CANCEL(R.string.fk_steam_sign_in_cancelled),
+        STEAM_STOP(R.string.fk_stopped_after_steam_sign_in_failed),
+        CONNECTED(R.string.fk_steam_host_connected),
+        LAN_FAILED(R.string.fk_remote_connection_failed),
+        NATIVE(R.string.fk_runtime_started),
+        FRAME(R.string.fk_first_frame_drawn),
+        QUIT(R.string.fk_exit_requested),
+        RETURNED(R.string.fk_runtime_returned);
+
+        val label get() = str(labelId)
     }
 
     data class Snapshot(val started: Long, val pid: Int, val stage: Stage, val frame: Boolean,
                         val result: Int?) {
         fun describe() = buildString {
             append(stage.label)
-            if (result != null) append(" · Code $result")
-            if (stage != Stage.FRAME) append(if (frame) " · First frame drawn" else " · No frame data")
+            if (result != null) append(str(R.string.fk_code, result))
+            if (stage != Stage.FRAME) append(if (frame) str(R.string.fk_first_frame_drawn_detail) else str(R.string.fk_no_frame_data))
         }
 
         fun matchExit(processId: Int, timestamp: Long) =
@@ -32,21 +34,34 @@ class FieldRun(private val file: File, private val started: Long, private val pi
     }
 
     companion object {
-        /** Preserve shared-event ordering on upgrade. Do not import old debug switches. */
-        fun environment(side: Int, ram: Int, previous: String?, timing: Boolean): Array<String> {
+        /** Always construct a clean comparison. Never inherit old debug overrides. */
+        fun environment(side: Int, ram: Int, trial: GpuTrial): Array<String> {
             val limit = when (side) {
                 0, 1024, 512, 256 -> side
                 else -> if (ram in 1..12288) 512 else 0
             }
-            val old = previous.orEmpty().lines()
-            val shared = "MACHLATOR_SHARED_EVENT_ORDER=1" in old && "MACHLATOR_EVENT_ORDER=0" !in old
             return buildList {
                 add("MACHLATOR_TEXTURE_MAX=$limit")
                 add("MACHLATOR_H3_COMPLETE_DRAWS=1")
                 add("MACHLATOR_UPLOAD_SNAPSHOT=commit")
-                if (shared) add("MACHLATOR_SHARED_EVENT_ORDER=1")
-                if (timing) add("MACHLATOR_GPU_PASS_CHECK=1")
+                add("MACHLATOR_SHARED_EVENT_ORDER=1")
+                trial.env?.let { add(it) }
             }.toTypedArray()
+        }
+
+        private val controlledKeys = setOf("MACHLATOR_SHARED_EVENT_ORDER","MACHLATOR_EVENT_ORDER",
+            "MACHLATOR_H3_COMPLETE_DRAWS","MACHLATOR_UPLOAD_SNAPSHOT","MACHLATOR_TEXTURE_MAX",
+            "MACHLATOR_TOP_MIP_MARK","MACHLATOR_LIGHT_CHECK","MACHLATOR_RENDER_CHECK",
+            "MACHLATOR_SHADER_MATH","MACHLATOR_PERF_LINES","TU_DEBUG","TU_AUTOTUNE_ALGO") +
+            GpuTrial.entries.mapNotNull { it.env?.substringBefore('=') }
+
+        fun scriptEnvironment(env: List<String>) = env.filterNot { it.substringBefore('=').trim() in controlledKeys }
+
+        // Match the exact array passed to nativeSetUserEnv. Never persist a free-form environment.
+        fun applied(env: Array<String>): GpuTrial? {
+            val side = env.singleOrNull { it.startsWith("MACHLATOR_TEXTURE_MAX=") }
+                ?.substringAfter('=')?.toIntOrNull() ?: return null
+            return GpuTrial.entries.singleOrNull { env.contentEquals(environment(side, 0, it)) }
         }
 
         private val terminal = setOf(Stage.CANCEL, Stage.STEAM_STOP, Stage.LAN_FAILED, Stage.QUIT, Stage.RETURNED)

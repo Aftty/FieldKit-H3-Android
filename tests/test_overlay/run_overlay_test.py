@@ -22,7 +22,9 @@ import toolchain  # noqa: E402
 
 WORK = ROOT / "work" / "test_overlay"
 KT = ROOT / "android-app" / "src" / "main" / "kotlin" / "kr" / "fieldkit" / "h3" / "mac"
-SOURCES = [KT / "OverlayModel.kt", KT / "HudPlace.kt", KT / "HudItems.kt", KT / "HudPower.kt", KT / "HudSettings.kt", KT / "SettingsFile.kt", KT / "MtlfxUpscaler.kt", KT / "MetalFxProbe.kt", KT / "SessionSummary.kt", KT / "FieldRun.kt",
+SOURCES = [KT / "OverlayModel.kt", KT / "HudPlace.kt", KT / "HudItems.kt", KT / "HudPower.kt", KT / "HudSettings.kt", KT / "SettingsFile.kt", KT / "MtlfxUpscaler.kt", KT / "MetalFxProbe.kt", KT / "SessionSummary.kt", KT / "FieldPerformance.kt", KT / "FieldGpuTrace.kt", KT / "FieldRun.kt", KT / "FieldGraphics.kt", KT / "FieldAdaptive.kt",
+           KT / "FieldLanguage.kt", KT / "ControlModel.kt", KT / "FieldArchive.kt", KT / "FieldPatch.kt",
+           KT / "FieldConverter.kt", Path(__file__).with_name("KoreanPatchTest.kt"),
            Path(__file__).resolve().parent / "OverlayTest.kt"]
 
 

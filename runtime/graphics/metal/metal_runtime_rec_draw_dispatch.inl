@@ -1134,6 +1134,7 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
     if (enc && enc->cmd_buf && enc->in_render_pass) {
         record_postponed(enc);
         flush_vertex_source(enc);
+        pass_count::close_state(enc);
         std::string pass_desc;
         // R10: only an encoder that has an entry (pass_traced) takes g_trace_mtx; all of them with legacy_record_paths.
         if (enc->pass_traced.load(std::memory_order_acquire) || legacy_record_paths()) {
@@ -1188,6 +1189,7 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
             resolve_visibility_results_locked(enc);
             enc->cmd_buf->enc_since_rp = 0;
             enc->cmd_buf->last_rp_att_hash = enc->att_hash;
+            pass_count::end(enc);
             if (bc_wanted(enc->cmd_buf)) {
                 if (g_bc_forensic) {
                     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1416,9 +1418,11 @@ bool cenc_dispatch_prologue_locked(MlrMTLComputeCommandEncoder* enc, VkPipeline 
     if (went_on) {
         enc->cmd_buf->compute_finish_pending = true;
         hot_add(kHotCcEncodersJoined);
+        if (enc->cmd_buf->gpu_marks) enc->cmd_buf->gpu_marks->went_on = true;
     }
     // A blit encoder that was never ended may have left an uploaded image in TRANSFER_DST: the dispatch may sample it.
     upload_run_close_locked(enc->cmd_buf);
+    const bool behind_all = repeats_barrier(enc->cmd_buf);  // before the handle is taken
     VkCommandBuffer cmd = enc->cmd_buf->cmd;
     if (enc->bound_pipeline != pipe) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
@@ -1471,6 +1475,7 @@ bool cenc_dispatch_prologue_locked(MlrMTLComputeCommandEncoder* enc, VkPipeline 
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     VkPipelineStageFlags src_stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    bool spared = false;
     if (before == compute_run::Before::kAll) {
         // Vertex-shader storage writes of an earlier render pass as well (R7, docs/runtime-audit.md).
         src_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
@@ -1487,6 +1492,14 @@ bool cenc_dispatch_prologue_locked(MlrMTLComputeCommandEncoder* enc, VkPipeline 
             src_stages |= VK_PIPELINE_STAGE_HOST_BIT;
             mb.srcAccessMask |= VK_ACCESS_HOST_WRITE_BIT;
         }
+        if (behind_all && spare_barriers()) {
+            // The barrier in front (all commands, all writes -> all commands, all accesses) holds for everything but the host.
+            hot_add(kHotBarriersSpared);
+            if (!host) return true;
+            spared = true;
+            src_stages = VK_PIPELINE_STAGE_HOST_BIT;
+            mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+        }
     } else if (enc->cmd_buf->xfer_pending) {
         // Deferred blit copies (xfer_begin_locked) are only ordered before the compute stage by the first dispatch's
         // barrier: a later indirect dispatch may read arguments one of them wrote.
@@ -1501,7 +1514,7 @@ bool cenc_dispatch_prologue_locked(MlrMTLComputeCommandEncoder* enc, VkPipeline 
         mb.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
     }
     vkCmdPipelineBarrier(cmd, src_stages, dst_stages, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    count_barrier(before == compute_run::Before::kAll ? kBarDispatchFull : kBarDispatchCc);
+    count_barrier(spared ? kBarDispatchHost : before == compute_run::Before::kAll ? kBarDispatchFull : kBarDispatchCc);
     return true;
 }
 
@@ -1642,8 +1655,13 @@ void xfer_begin_locked(MlrMTLCommandBuffer* cb, uint64_t rd_b, uint64_t rd_e, ui
     MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
     const XferRanges::Range rd{rd_b, rd_e}, wr{wr_b, wr_e};
     readback_run_close_locked(cb);
+    const bool behind_all = !cb->xfer_pending && repeats_barrier(cb);  // before the handle is taken
     sync_test::full_barrier(cb->cmd, sync_test::kBlit);
-    if (!cb->xfer_pending) {
+    if (behind_all && spare_barriers()) {
+        hot_add(kHotBarriersSpared);  // the same sources, and transfers among the destinations
+        cb->xfer_pending = true;
+        cb->xfer_ranges.clear();
+    } else if (!cb->xfer_pending) {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1805,6 +1823,7 @@ bool start_next_chunk_locked(MlrMTLCommandBuffer* cb, bool alone) MLR_REQUIRES_S
     cb->compute_finish_pending = false;  // the full barrier below orders the ended chunk before everything
     cb->xfer_pending = false;
     cb->xfer_ranges.clear();
+    cb->last_pass.n = 0;
 
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -1816,6 +1835,7 @@ bool start_next_chunk_locked(MlrMTLCommandBuffer* cb, bool alone) MLR_REQUIRES_S
                          0, nullptr, 0, nullptr);
     count_barrier(kBarCbStart);
     if (!alone) breadcrumb(cb, cb->cmd, kEventWaitUnit);  // the time up to here belongs to whatever ran in between
+    note_behind_all(cb);
     return true;
 }
 // So that cb_commit can submit heavy compute dispatches as separate queue submissions without tripping Adreno's per-IB 2s

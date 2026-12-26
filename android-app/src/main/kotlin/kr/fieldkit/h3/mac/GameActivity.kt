@@ -54,6 +54,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // Same instance across activity recreations in this one-run :game process.
         @Volatile private var fieldRun: FieldRun? = null
         const val EXTRA_FIELD_START = "field_start"
+        const val EXTRA_FIELD_FPS = "field_fps"
 
         /** After the system reports the end of this screen's coming up (and of the turn): the last frames of it. */
         private const val SCREEN_SETTLE_MS = 120L
@@ -585,7 +586,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val dtMs = now - lastLoadWallMs
         // The busiest thread: read only while the HUD shows it (a hundred-odd small files a second).
         val topThreadPct = if (hud.shows(HudItem.THREAD)) busiestThreadPct(now) else { threadTicksMs = 0L; -1 }
-        if (lastLoadWallMs != 0L && dtMs > 0) {
+        if (lastLoadWallMs != 0L && dtMs in 1..2500L) {
             // Apps cannot read /proc/stat since Android 8: CPU is this process's load (all its threads' CPU time,
             // CLOCK_PROCESS_CPUTIME_ID) over the cores it may run on: all of them, or the ones left by the "CPU cores
             // for the game" setting (2026-12-10: up to then always all of them, so a game held to 4 cores never
@@ -595,7 +596,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             // GPU load: kgsl sysfs (system-wide) where the device lets apps read it; otherwise how long our own
             // command buffers kept the GPU busy over wall time: GPU timestamps with performance diagnostics on, the
             // submit -> completion spans the runtime always tracks otherwise.
-            val kgsl = readKgslBusy()
+            val kgsl = if (hud.shows(HudItem.GPU_LOAD)) readKgslBusy() else null
             val tsNs = gpuBusyNs - lastGpuBusyNs
             val busyNs = if (perfDiag && tsNs > 0L) tsNs else gpuQueueNs - lastGpuQueueNs
             val gpuPct = kgsl?.toLong() ?: (busyNs / 10_000L / dtMs).coerceIn(0L, 100L)
@@ -609,11 +610,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             runOnUiThread {
                 if (scaling) sampleResolution(now, frames, fps10, draws, (busyNs / 10_000L / dtMs).coerceIn(0L,100L).toInt(),
                     available, low, thermal)
-                hud.put(HudItem.CPU_LOAD, "$cpuPct%")
+                if (hud.shows(HudItem.CPU_LOAD)) hud.put(HudItem.CPU_LOAD, "$cpuPct%")
                 // The busiest thread's share of one core: a game held back by one thread (its main or render thread at
                 // 100 %) shows a low load of the whole CPU.
                 hud.put(HudItem.THREAD, if (topThreadPct >= 0) "$topThreadPct%" else null)
-                hud.put(HudItem.GPU_LOAD, "$gpuPct%")
+                if (hud.shows(HudItem.GPU_LOAD)) hud.put(HudItem.GPU_LOAD, "$gpuPct%")
                 hud.put(HudItem.RAM, ram)
                 hud.put(HudItem.GAME_RAM, gameRam)
                 hud.render()
@@ -858,6 +859,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         settingsPanel.factsChanged()
     }
 
+    @Volatile private var gpuOptionsRecord: String? = null
     private val perfUpdater = object : Runnable {
         override fun run() {
             if (!launched) return
@@ -865,9 +867,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             val fpsX10 = perfStats[0]
             val frames = perfStats[1]
             fieldRun?.observeFrames(frames)
-            val fpsStr = "${fpsX10 / 10}.${fpsX10 % 10}"
-            // Average frame time over the same window the FPS is measured on.
-            val msStr = if (fpsX10 > 0) String.format(Locale.US, str(R.string.time_ms), 10_000.0 / fpsX10) else str(R.string.ms)
+            if (frames > 0) gpuOptionsRecord?.let {
+                FieldRuntime.nativeLogLine(it)
+                gpuOptionsRecord = null
+            }
             // Frames added by frame generation, per second, over a window of at least a second.
             val nowMs = SystemClock.elapsedRealtime()
             if (nowMs - fgWindowMs >= 1000L) {
@@ -879,10 +882,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 checkMetalFxRun()
                 checkFsrFgHint()
             }
-            // LSFG stands in for FSR 3.1 while the game gives no motion vectors (fsrHint 1).
-            val fgName = if (LiveSettings.effectiveFgEngine(live.fgEngine, mfxRan) == LiveSettings.FG_ENGINE_FSR &&
-                fsrHint != FsrFgHint.NO_VECTORS_LSFG) "FSR" else "LSFG"
-            val fgStr = if (fgRate > 0.5) String.format(Locale.US, str(R.string.t_1f_with, fgName), fpsX10 / 10.0 + fgRate) else ""
             // Temperatures (every 2 s) also when the HUD is off: their thermal-status log line keeps working.
             // The sensors and /proc are read on a thread of their own (up to 0.3.7 here: hundreds of small files on the
             // thread that draws the controls and takes the touches).
@@ -890,19 +889,34 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             // Frame count and draws per second are in the log ("Present frame" lines), not on screen.
             // JNI counts generated frames, but not successful presents. Only the FKH3 report measures out_fps.
             val field = fieldRun != null
-            hud.put(HudItem.FPS, if (field) "Render $fpsStr fps$drawableLabel" else "$fpsStr fps")
-            hud.put(HudItem.FRAME_TIME, msStr)
-            hud.put(HudItem.GENERATED, fgStr.takeIf { it.isNotEmpty() }?.let { if (field) "Output ≈$it" else it })
+            if (hud.shows(HudItem.FPS)) {
+                val fpsStr = "${fpsX10 / 10}.${fpsX10 % 10}"
+                hud.put(HudItem.FPS, if (field) "Render $fpsStr fps$drawableLabel" else "$fpsStr fps")
+            }
+            if (hud.shows(HudItem.FRAME_TIME)) {
+                val ms = if (fpsX10 > 0) String.format(Locale.US, str(R.string.time_ms), 10_000.0 / fpsX10) else str(R.string.ms)
+                hud.put(HudItem.FRAME_TIME, ms)
+            }
+            if (hud.shows(HudItem.GENERATED)) {
+                // LSFG stands in for FSR 3.1 while the game gives no motion vectors.
+                val fg = if (fgRate > 0.5) {
+                    val name = if (LiveSettings.effectiveFgEngine(live.fgEngine, mfxRan) == LiveSettings.FG_ENGINE_FSR &&
+                        fsrHint != FsrFgHint.NO_VECTORS_LSFG) "FSR" else "LSFG"
+                    val value = String.format(Locale.US, str(R.string.t_1f_with, name), fpsX10 / 10.0 + fgRate)
+                    if (field) "Output ≈$value" else value
+                } else null
+                hud.put(HudItem.GENERATED, fg)
+            }
             if (hud.shows(HudItem.CLOCK)) hud.put(HudItem.CLOCK, android.text.format.DateFormat.getTimeFormat(this@GameActivity).format(java.util.Date()))
             showShaderStubs(perfStats[5])
             updateStartupNote(frames)
             updatePreferredDisplayMode()
             checkDisplayRate()
             updateHdrWindowMode()
-            // The saved presets of the game's graphics groups go in once the game can take them (its config system
-            // exists and it draws); the runtime keeps them if the game applies its own settings later.
-            // The load line keeps its counters current even while hidden (its rates are differences).
-            if (tick % 4 == 0) {
+            // No /proc, sysfs or Binder work for hidden load rows. Start a new interval on resume.
+            if (tick % 4 == 0 && (adaptive != null || hud.shows(HudItem.CPU_LOAD) ||
+                    hud.shows(HudItem.GPU_LOAD) || hud.shows(HudItem.THREAD) ||
+                    hud.shows(HudItem.RAM) || hud.shows(HudItem.GAME_RAM))) {
                 val gpuBusyNs = perfStats[3]
                 val gpuQueueNs = perfStats[6]
                 val draws = perfStats[2]
@@ -1120,6 +1134,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         abFlags = intent.getIntExtra(EXTRA_AB_FLAGS, 0)
         psoWarmupOnly = intent.getBooleanExtra(EXTRA_PSO_WARMUP_ONLY, false)
         live = LiveSettings.load(this)
+        // Use the launcher's cap for both the panel and native startup. On activity
+        // recreation the running game may already have a newer in-game slider value.
+        if (fieldRun != null && !launched && !psoWarmupOnly) {
+            val cap = intent.getIntExtra(EXTRA_FIELD_FPS, -1)
+            if (cap == 0 || cap in LiveSettings.FPS_LIMIT_MIN..LiveSettings.FPS_LIMIT_MAX) live.fpsLimit = cap
+        }
         live.debugMode = intent.getBooleanExtra(EXTRA_DEBUG_MODE, false)  // Debug-only choices (waiting for shaders)
         mfxRan = GameLibrary.current?.let { MetalFxProbe.hasRun(GameLibrary.dataDir(this, it.id)) } == true
         activityManager =getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -1138,7 +1158,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // 3:2) instead of 16:9, so its picture fills the whole screen. It is a real view of that shape, not a stretch;
         // the height stays what the launcher chose, the width follows.
         baseGameWidth = gameWidth
-        if (fieldRun != null && !psoWarmupOnly && live.aspectMode == LiveSettings.ASPECT_16_9 &&
+        if (fieldRun != null && !psoWarmupOnly && live.frameGen == 0 && live.aspectMode == LiveSettings.ASPECT_16_9 &&
             gameWidth == resolutionForHeight(gameHeight).second) {
             adaptive = FieldAdaptive.create(gameHeight, live.adaptiveFloor)
         }
@@ -1250,6 +1270,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             warmupRun = psoWarmupOnly,
             renderWidth = gameWidth,
             renderHeight = gameHeight,
+            initialHeight = if (fieldRun != null) gameHeight else 0,
             launchedAspect = live.aspectMode,
             driver = intent.getStringExtra(EXTRA_VK_DRIVER_LIB) ?: "",
             gameRamMb = intent.getIntExtra(EXTRA_GAME_RAM_MB, 0),
@@ -1267,6 +1288,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             live,
             overlayFacts,
             onAspect = { mode -> applyAspect(mode) },
+            onAdaptive = ::refreshAdaptive,
             controls = { controls },
             padView = controlsView,
             onPadChanged = { applyPadSettings() },
@@ -1335,6 +1357,14 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private val adaptivePicture = IntArray(7)
     private var drawableLabel = ""
 
+    private fun refreshAdaptive() {
+        if (adaptive?.awaitingSize == true && launched && !gameReturned)
+            FieldRuntime.nativeSetDisplaySize(gameWidth, gameHeight)
+        drawableLabel = ""
+        adaptive = if (live.frameGen == 0 && live.aspectMode == LiveSettings.ASPECT_16_9 && !psoWarmupOnly)
+            FieldAdaptive.create(overlayFacts.initialHeight, live.adaptiveFloor, gameHeight) else null
+    }
+
     private fun sampleResolution(now: Long, frames: Long, fps10: Long, draws: Long, gpu: Int,
                                  available: Long, low: Boolean, thermal: Int) {
         val policy = adaptive ?: return
@@ -1397,6 +1427,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         overlayFacts.renderWidth = gameWidth
         applySurfaceSize()
         FieldRuntime.nativeSetDisplaySize(gameWidth, gameHeight)
+        refreshAdaptive()
     }
 
     /** The spatial upscaler that runs: the player's choice, for a game that runs no MetalFX upscaler of its own. */
@@ -1473,6 +1504,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         controlsView.engine.aimSens = live.aimSens
         controlsView.engine.camera = live.fieldCamera
         controlsView.engine.turnSensitivity = live.turnSensitivity
+        controlsView.engine.turnReach = live.turnReach
+        controlsView.engine.turnCurve = live.turnCurve
         controlsView.pointerMouse = live.pointerMouse
         controlsView.pointerSpeed = live.pointerSpeed
         // A real controller replaces the on-screen controls, and so do a real keyboard and mouse while they are used; only
@@ -1858,12 +1891,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             android.util.Log.i("MLR_START", "the start waited ${SystemClock.elapsedRealtime() - heldSince} ms for the screen ($screenSettledBy)")
             // A game started through a launch script (launcher.sh / Launch.sh): what the library read from it, as data.
             GameLibrary.current?.takeIf { it.launchArgs.isNotEmpty() || it.launchEnv.isNotEmpty() || it.launchCwd.isNotEmpty() }?.let {
-                if (!psoWarmupOnly) FieldRuntime.nativeSetLaunchScript(it.launchArgs.toTypedArray(), it.launchEnv.toTypedArray(), it.launchCwd)
+                val scriptEnv = if (fieldRun != null) FieldRun.scriptEnvironment(it.launchEnv) else it.launchEnv
+                if (!psoWarmupOnly) FieldRuntime.nativeSetLaunchScript(it.launchArgs.toTypedArray(), scriptEnv.toTypedArray(), it.launchCwd)
             }
             if (!psoWarmupOnly) FieldRuntime.nativeSetPlayerArgs(intent.getStringArrayExtra(EXTRA_PLAYER_ARGS) ?: emptyArray())
             // The player's own variables (launch options, debug tab): set after the launch script's, before the graphics driver
             // loads; the PSO warm-up gets them too (shader switches such as MACHLATOR_SHADER_AUDIT apply to its compiles).
-            FieldRuntime.nativeSetUserEnv(intent.getStringArrayExtra(EXTRA_ENV_VARS) ?: emptyArray())
+            val userEnv = intent.getStringArrayExtra(EXTRA_ENV_VARS) ?: emptyArray()
+            FieldRuntime.nativeSetUserEnv(userEnv)
+            if (fieldRun != null) gpuOptionsRecord = FieldRun.applied(userEnv)?.record()
             // Start only after the Steam host has signed in for H3.
             fieldRun?.mark(FieldRun.Stage.STEAM)
             if (!storeSignIn(logPath)) {

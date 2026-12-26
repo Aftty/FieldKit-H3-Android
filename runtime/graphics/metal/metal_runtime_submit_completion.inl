@@ -467,6 +467,7 @@ std::deque<LateSignal> g_late_signals;
 std::atomic<uint64_t> g_stat_handlers{0}, g_stat_sched_handlers{0}, g_stat_listeners{0}, g_stat_signals{0};
 std::atomic<uint64_t> g_stat_wait_completed{0}, g_stat_wait_completed_ns{0};
 std::atomic<uint64_t> g_stat_copy_waits_left_out{0};  // waits for texture copies that returned at once (copy_wait.hpp)
+std::atomic<uint64_t> g_stat_gpu_busy_screen_ns{0}, g_stat_gpu_busy_screen_n{0};  // of it, behind a wait for the swapchain image
 std::atomic<uint64_t> g_stat_gpu_busy_ns{0}, g_stat_cmdbufs_done{0}, g_stat_max_latency_ns{0};
 
 // Battery saver of the game's frame generation (MetalDebugOptions::mtlfx_fg_eco, the word "eco" in the marker file).
@@ -1010,6 +1011,10 @@ void completion_thread_main() {
             static int64_t s_prev_done = 0;
             const int64_t begin = std::max(pc.cb->submit_ns, s_prev_done);
             if (done_ns > begin) g_stat_gpu_busy_ns.fetch_add(static_cast<uint64_t>(done_ns - begin), std::memory_order_relaxed);
+            if (pc.cb->waits_for_screen) {  // it may have stood there instead of working: check=gpu_queue
+                g_stat_gpu_busy_screen_ns.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, done_ns - begin)), std::memory_order_relaxed);
+                g_stat_gpu_busy_screen_n.fetch_add(1, std::memory_order_relaxed);
+            }
             // For the hangcheck guard the clock starts when the driver had the whole command buffer (queued_ns).
             const int64_t ran_ns =
                 done_ns - std::max(pc.cb->queued_ns != 0 ? pc.cb->queued_ns : pc.cb->submit_ns, s_prev_done);

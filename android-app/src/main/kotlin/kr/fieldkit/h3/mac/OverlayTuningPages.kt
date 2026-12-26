@@ -28,7 +28,7 @@ internal object FsrFgHint {
 internal object PicturePage {
     val builders: Map<String, OverlayBuilder> = mapOf(
         "upscaler" to ::upscaler, "frame_gen" to ::frameGen, "game_fg" to ::gameFg, "fps_limit" to ::fpsLimit,
-        "screen_rate" to ::screenRate,
+        "screen_rate" to ::screenRate, "adaptive" to ::adaptive,
         "widescreen" to ::widescreen, "hdr" to ::hdr)
 
     /**
@@ -202,7 +202,9 @@ internal object PicturePage {
             live.frameGen = if (enabled) 2 else 0
             FieldRuntime.nativeSetFrameGenEngine(live.fgEngine)
             FieldRuntime.nativeSetFrameGen(live.frameGen, live.fgFlow, live.fgPerformance)
+            h.onAdaptive()
             h.save()
+            h.rebuild()
         }
     }
 
@@ -240,6 +242,27 @@ internal object PicturePage {
                 FieldRuntime.nativeSetFpsLimit(live.fpsLimit)
             },
             onDone = { h.save() })
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    private fun adaptive(h: OverlayHost, item: OverlayItem) {
+        val live = h.live
+        val start = h.facts.initialHeight
+        if (live.aspectMode != LiveSettings.ASPECT_16_9 || live.frameGen != 0) {
+            h.row("Adaptive resolution", "Paused. Use 16:9 and disable frame generation to resume.")
+            return
+        }
+        val floors = FieldAdaptive.floors(start)
+        h.selectRow("Adaptive resolution", "Minimum resolution under load. Off keeps the current size until restart.",
+            floors.map { if (it == 0) "Off" else "${it}p – ${start}p" },
+            floors.indexOf(live.adaptiveFloor).coerceAtLeast(0),
+            enabled = { floors[it] <= h.facts.renderHeight },
+            onDisabled = { android.widget.Toast.makeText(h.activity, "Choose a minimum at or below the current size.", android.widget.Toast.LENGTH_SHORT).show() }
+        ) { i ->
+            live.adaptiveFloor = floors[i]
+            h.onAdaptive()
+            h.save()
+        }
     }
 
     /** The screen rate the game is told, next to the limit (user, 2026-12-13: not found in the launcher alone). */

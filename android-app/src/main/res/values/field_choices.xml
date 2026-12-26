@@ -1,0 +1,6 @@
+<resources>
+    <color name="field_choice_surface">#30303B</color>
+    <color name="field_choice_popup">#26262F</color>
+    <color name="field_choice_value">#F6F7FA</color>
+    <color name="field_choice_muted">#BCC2CE</color>
+</resources>

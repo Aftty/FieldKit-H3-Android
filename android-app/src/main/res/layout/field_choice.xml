@@ -1,0 +1,12 @@
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:minHeight="48dp"
+    android:paddingHorizontal="14dp"
+    android:paddingVertical="10dp"
+    android:gravity="start|center_vertical"
+    android:duplicateParentState="true"
+    android:textColor="@color/field_choice_text"
+    android:textSize="16sp"
+    android:drawableEnd="@drawable/field_choice_arrow"
+    android:drawablePadding="8dp" />

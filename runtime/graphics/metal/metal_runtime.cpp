@@ -33,6 +33,7 @@
 #include "metal_runtime_history_check.hpp"
 #include "metal_runtime_light_check.hpp"
 #include "metal_runtime_output_encoding.hpp"
+#include "metal_runtime_pass_facts.hpp"
 #include "split_pass.hpp"
 #include "lost_pipelines.hpp"
 #include "open_cmdbufs.hpp"
@@ -237,6 +238,9 @@ void vk_format_block_info(VkFormat fmt, uint32_t& out_block_bytes, TextureBlock&
 
 // Interface audit (UIAUDIT lines; on by itself on Adreno 840, marker machlator_ui_audit): metal_runtime_diag_ui_audit.inl
 #include "metal_runtime_diag_ui_audit.inl"
+
+// What the render passes could share, and vertex outputs nobody reads: metal_runtime_rec_pass_facts.inl
+#include "metal_runtime_rec_pass_facts.inl"
 
 // An encoder that goes on with the render pass of the one before it (MACHLATOR_JOIN_PASSES=1): metal_runtime_rec_pass_join.inl
 #include "metal_runtime_rec_pass_join.inl"
@@ -743,6 +747,9 @@ void get_frame_perf_facts(FramePerfFacts& out) {
     out.latency_ns = frame_perf::g_latency_ns.load(r);
     out.gpu_wait_ns = frame_perf::g_waits_ns[stage0::kPaceInFlight].load(r);
     out.late_start_ns = frame_perf::g_waits_ns[stage0::kPaceLowLatency].load(r);
+    out.late_wakes = g_late_wakes.load(r);
+    out.limit_changes = g_limit_changes.load(r);
+    out.last_thermal_ns = g_last_thermal_ns.load(r);
     out.limit_ns = frame_perf::g_waits_ns[stage0::kPaceFpsLimit].load(r);
     out.image_wait_ns = frame_perf::g_waits_ns[stage0::kPaceAcquire].load(r);
     out.queue_lock_waits = g_stat_qlock_waits.load(r);
@@ -759,17 +766,36 @@ void get_frame_perf_facts(FramePerfFacts& out) {
     out.event_joined = mtl_events::g_run_joined.load(r);
     out.event_stood = mtl_events::g_run_stood.load(r);
     out.event_held_ns = mtl_events::g_run_held_ns.load(r);
-    for (uint32_t i = 0; i < kBarSiteCount; ++i) out.barriers += hot_sum(kHotBarrier0 + i);
+    static_assert(std::size(FramePerfFacts{}.barriers_by) == kBarSiteCount);
+    for (uint32_t i = 0; i < kBarSiteCount; ++i) out.barriers += out.barriers_by[i] = hot_sum(kHotBarrier0 + i);
+    out.barriers_spared = hot_sum(kHotBarriersSpared);
     for (const BarrierSite s : {kBarDispatchFull, kBarComputeFinish, kBarCbStart, kBarXferIn}) {
         out.barriers_wide += hot_sum(kHotBarrier0 + static_cast<uint32_t>(s));
     }
     out.compute_joined = hot_sum(kHotCcEncodersJoined);
     out.passes_joined = pass_join::g_joined.load(r) - pass_join::g_parted.load(r);
+    out.passes_parted = pass_join::g_parted.load(r);
+    static_assert(std::size(FramePerfFacts{}.pass_next) == static_cast<size_t>(pass_facts::Next::kCount));
+    for (size_t i = 0; i < std::size(out.pass_next); ++i) out.pass_next[i] = pass_count::g_next[i].load(r);
+    out.passes_empty = pass_count::g_empty.load(r);
+    out.passes_cleared = pass_count::g_cleared.load(r);
+    out.passes_fold = pass_count::g_folds.load(r);
+    out.depth_passes = pass_count::g_depth_passes.load(r);
+    out.depth_draws = pass_count::g_depth_draws.load(r);
+    out.depth_verts = pass_count::g_depth_verts.load(r);
+    out.unread_draws = pass_count::g_unread_draws.load(r);
+    out.unread_verts = pass_count::g_unread_verts.load(r);
+    out.unread_outputs = pass_count::g_unread_outputs.load(r);
+    out.unread_trimmed = empty_fragment_on();
+    out.gpu_screen_ns = g_stat_gpu_busy_screen_ns.load(r);
+    out.gpu_screen_n = g_stat_gpu_busy_screen_n.load(r);
     out.att_load_bytes = pass_bytes::g_load.load(r);
     out.att_clear_bytes = pass_bytes::g_clear.load(r);
     out.att_store_bytes = pass_bytes::g_store.load(r);
     out.att_drop_bytes = pass_bytes::g_drop.load(r);
     out.att_late_bytes = pass_bytes::g_late.load(r);
+    out.att_late_kept_bytes = pass_bytes::g_late_kept.load(r);
+    out.att_late_drop_bytes = pass_bytes::g_late_drop.load(r);
     out.copy_bytes = pass_bytes::g_copied.load(r);
     out.draws = g_total_draw_count.load(r);
     out.dispatches = total_dispatch_count();
@@ -1061,7 +1087,8 @@ void request_diag_window(const char* why) { diag_watch::request(why); }
 void set_fps_limit(uint32_t fps) {
     if (fps != 0 && fps < 5) fps = 5;
     if (fps > 240) fps = 240;
-    g_fps_limit.store(fps, std::memory_order_relaxed);  // logged where it is applied (pace_next_drawable)
+    if (g_fps_limit.exchange(fps, std::memory_order_relaxed) != fps)
+        g_limit_changes.fetch_add(1, std::memory_order_relaxed);
 }
 
 void set_thermal_guard(bool on) {

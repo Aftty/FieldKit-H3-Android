@@ -579,6 +579,12 @@ struct GpuMarks {
     std::vector<uint32_t> slots;  // of the query pool, in the order they were recorded; the first: the buffer's start
     std::vector<Unit> units;
     bool open = false;  // the last unit
+    bool full = false;     // more units than there is room for: the frame is not counted
+    uint32_t first_at = 0;  // gpu_pass::g_next at the first slot
+    // Of the compute encoders, for perf::GpuBefore.
+    const void* encoder = nullptr;  // the last one that dispatched
+    bool went_on = false;           // the next dispatch goes on where the encoder before ended
+    uint32_t repeats = 0;           // wide barriers with nothing recorded since the last one
 };
 // The VkCommandBuffer a Metal command buffer records into. With MACHLATOR_JOIN_PASSES=1 (metal_runtime_rec_pass_join.inl) the
 // render pass of an ended encoder may still be open in it, for the next encoder to go on with: whoever takes the handle to
@@ -590,6 +596,11 @@ struct CmdHandle {
     VkCommandBuffer raw = VK_NULL_HANDLE;
     bool left_open = false;
     bool owes = false;
+    // What has been true since the last time the handle was taken; taking it says that something may have been recorded.
+    // Set only with MACHLATOR_SPARE_BARRIERS=1 and in measured command buffers (gpu_pass), else always 0.
+    static constexpr uint8_t kBehindAll = 1;  // the last command: a barrier, everything before it -> everything behind it
+    static constexpr uint8_t kNoCopy = 2;     // a blit encoder was made and has recorded nothing
+    uint8_t untaken = 0;
     void end_pass() {
         if (__builtin_expect(left_open, 0)) {
             left_open = false;
@@ -597,6 +608,7 @@ struct CmdHandle {
         }
     }
     operator VkCommandBuffer() {
+        if (__builtin_expect(untaken != 0, 0)) untaken = 0;
         end_pass();
         if (__builtin_expect(owes, 0)) {
             owes = false;
@@ -608,6 +620,7 @@ struct CmdHandle {
         raw = c;
         left_open = false;
         owes = false;
+        untaken = 0;
         return *this;
     }
     bool operator==(VkCommandBuffer c) const { return raw == c; }
@@ -692,6 +705,8 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // next pass directly follows it) and that pass's attachment hash.
     uint32_t enc_since_rp = 1;
     uint64_t last_rp_att_hash = 0;
+    pass_facts::Pass last_pass;  // the last pass that ended in it (pass_count); n = 0: none, or an event was waited for since
+    bool waits_for_screen = false;  // one of its submissions waits for the swapchain image (check=gpu_queue)
     // Pipeline state last added to this command buffer's fault trace (trace_cb collapses repeats anyway): repeated
     // binds of one PSO skip the trace's string building and lock. Atomic: parallel sub-encoders share the buffer.
     std::atomic<const void*> last_traced_pso{nullptr};

@@ -373,6 +373,15 @@ internal object ControlsPage {
             h.sliderRow("Turn speed", "Turn speed when using the floating stick.",
                 20, 200, live.turnSensitivity, 5, { "$it %" },
                 onChange = { live.turnSensitivity = it; h.onPadChanged() }, onDone = { h.save() })
+            h.sliderRow("Turn distance", "Lower it to keep turning with less thumb travel.",
+                60, 150, live.turnReach, 5, { "$it %" },
+                onChange = { live.turnReach = it; h.onPadChanged() }, onDone = { h.save() })
+            h.sliderRow("Turn acceleration", "100% is linear. Higher values slow small turns for precision.",
+                100, 240, live.turnCurve, 5, { "$it %" },
+                onChange = { live.turnCurve = it; h.onPadChanged() }, onDone = { h.save() })
+            h.sliderRow("Aim sensitivity", "Multiplier while holding LT.",
+                20, 300, live.aimSens, 5, { "$it %" },
+                onChange = { live.aimSens = it; h.onPadChanged() }, onDone = { h.save() })
         }
         h.sliderRow(str(R.string.look_sensitivity),
             str(R.string.the_camera_swipe_the_camera_area),

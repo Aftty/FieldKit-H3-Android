@@ -428,6 +428,7 @@ private:
         std::snprintf(span, sizeof(span), "%.0fs", perf_secs_);
         say(performance_lines(span, *perf_last_, *now, x, true));
         say(gpu_pass_lines(span, x.gpu));
+        say(gpu_sample_lines(span, x.gpu));
         graphics();
         pass_requested_ = false;
         for (LongSpan& l : long_) {

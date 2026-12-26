@@ -22,6 +22,7 @@ object StoreJob {
         @Volatile var total = 0L; internal set
         @Volatile var phase = StoreDownload.PHASE_DOWNLOAD; internal set
         @Volatile var error: String? = null; internal set
+        @Volatile internal var issue = DownloadIssue.OTHER
         @Volatile var speed = 0L; internal set  // smoothed installed bytes/s
         @Volatile var payloadSpeed = 0L; internal set
         @Volatile var parallelism = 0; internal set
@@ -166,7 +167,7 @@ object StoreJob {
             val job = if (old != null && old.dest == plan.dest.absolutePath) old else Job(store, id, plan.name, plan.dest.absolutePath)
             job.plan = plan; job.source = source
             job.total = plan.bytes; job.done = plan.bytes - remaining
-            job.error = null; job.stop = false
+            job.error = null; job.issue = DownloadIssue.OTHER; job.stop = false
             job.state = State.QUEUED
             jobs = jobs.filter { it !== old } + job
             save(app)
@@ -198,7 +199,7 @@ object StoreJob {
     fun resume(ctx: Context, job: Job) {
         synchronized(this) {
             if (job.state != State.PAUSED && job.state != State.FAILED) return
-            job.error = null; job.stop = false; job.resumeOnEnd = false; job.pauseNote = null; job.afterGame = false; job.waitWifi = false; job.retryAt = 0L
+            job.error = null; job.issue = DownloadIssue.OTHER; job.stop = false; job.resumeOnEnd = false; job.pauseNote = null; job.afterGame = false; job.waitWifi = false; job.retryAt = 0L
             // What the store prepared before the pause may hold a connection that is gone: it is asked for again.
             job.plan = null; job.source = null
             job.state = State.QUEUED
@@ -653,8 +654,8 @@ object StoreJob {
                     onLibraryChanged?.invoke()
                 }
             } catch (e: Throwable) {
-                log("download: ${job.store} ${job.id} stopped: $e")
-                e.cause?.let { log("download: cause: $it") }
+                job.issue = DownloadIssue.from(e)
+                log("download: ${job.store} ${job.id} stopped: ${job.issue}")
                 state = State.FAILED
                 error = shortError(job, e)
             }

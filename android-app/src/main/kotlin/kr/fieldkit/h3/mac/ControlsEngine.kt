@@ -215,12 +215,17 @@ class ControlsEngine(private val sink: ControlSink) {
         const val GYRO_ALWAYS = 2
     }
 
-    enum class Camera(val label: String) {
-        HYBRID("Swipe and turn"), DRAG("Swipe only"), STICK("Floating stick")
+    enum class Camera(private val labelId: Int) {
+        HYBRID(R.string.fk_swipe_and_turn), DRAG(R.string.fk_swipe_only), STICK(R.string.fk_floating_stick);
+
+        val label get() = str(labelId)
     }
 
     var camera = Camera.HYBRID
     var turnSensitivity = 100
+    /** 100 preserves the original radius. The curve depends on distance, never event rate. */
+    var turnReach = 100
+    var turnCurve = 140
 
     /** A control as it is on this screen: the element plus its place in pixels and its state. */
     class Item(val el: ControlElement) {
@@ -493,7 +498,9 @@ class ControlsEngine(private val sink: ControlSink) {
     private val padRefs = HashMap<Int, Int>()
     private var hasPad = false
     private var padDirty = false
-    private var lastPad: FloatArray? = null
+    private var lastMask = 0
+    private var padSent = false
+    private val lastAxes = FloatArray(6)
 
     private fun ref(map: HashMap<Int, Int>, code: Int, down: Boolean): Boolean {
         val n = map[code] ?: 0
@@ -551,7 +558,7 @@ class ControlsEngine(private val sink: ControlSink) {
         var mask = 0
         var lt = 0f
         var rt = 0f
-        for (code in padRefs.keys) {
+        if (padRefs.isNotEmpty()) for (code in padRefs.keys) {
             when (code) {
                 PadButtons.LT -> lt = 1f
                 PadButtons.RT -> rt = 1f
@@ -562,7 +569,9 @@ class ControlsEngine(private val sink: ControlSink) {
         var ly = 0f
         var rx = 0f
         var ry = 0f
-        for (it in items) {
+        // items is array-backed. Avoid fresh iterators on each unbuffered motion report.
+        for (i in items.indices) {
+            val it = items[i]
             when (it.el.bind) {
                 ControlElement.Bind.PAD_DPAD -> {
                     if (it.ny > 0.5f) mask = mask or (1 shl PadButtons.UP)
@@ -599,27 +608,38 @@ class ControlsEngine(private val sink: ControlSink) {
             }
         }
         // Keep the sustained turn independent of the event rate, the gyro and trigger swipes.
-        for (item in items) if (item.turning && item.pointer >= 0) {
+        for (i in items.indices) {
+            val item = items[i]
+            if (!item.turning || item.pointer < 0) continue
             val distance = hypot(item.nx, item.ny)
             if (distance <= 0.16f) continue
             val sens = turnSensitivity * item.el.sens / 10000f *
                 (if (padRefs.containsKey(PadButtons.LT)) aimSens / 100f else 1f)
-            val speed = ((distance - 0.16f) / 0.84f).pow(1.4f) * sens
+            val amount = (distance - 0.16f) / 0.84f
+            val speed = (if (turnCurve == 100) amount else amount.pow(turnCurve.coerceIn(100, 240) / 100f)) * sens
             val gain = (SWIPE_MIN_OUT + (1f - SWIPE_MIN_OUT) * speed.coerceAtMost(1f)) / distance
             rx += item.nx * gain * (if (item.el.invertX) -1f else 1f)
             ry += item.ny * gain * (if (item.el.invertY) -1f else 1f)
         }
         rx += gyroX
         ry += gyroY
-        fun unitLen(x: Float, y: Float): Pair<Float, Float> {
-            val len = hypot(x, y)
-            return if (len > 1f) (x / len) to (y / len) else x to y
-        }
-        val (flx, fly) = unitLen(lx, ly)
-        val (frx, fry) = unitLen(rx, ry)
-        val now = floatArrayOf(mask.toFloat(), flx, fly, frx, fry, lt, rt)
-        if (lastPad?.contentEquals(now) == true) return
-        lastPad = now
+        // No per-report pairs, boxed floats or snapshot arrays. Keep button bits as an Int.
+        val left = hypot(lx, ly)
+        val right = hypot(rx, ry)
+        val flx = if (left > 1f) lx / left else lx
+        val fly = if (left > 1f) ly / left else ly
+        val frx = if (right > 1f) rx / right else rx
+        val fry = if (right > 1f) ry / right else ry
+        if (padSent && mask == lastMask && flx == lastAxes[0] && fly == lastAxes[1] &&
+            frx == lastAxes[2] && fry == lastAxes[3] && lt == lastAxes[4] && rt == lastAxes[5]) return
+        padSent = true
+        lastMask = mask
+        lastAxes[0] = flx
+        lastAxes[1] = fly
+        lastAxes[2] = frx
+        lastAxes[3] = fry
+        lastAxes[4] = lt
+        lastAxes[5] = rt
         sink.pad(mask, flx, fly, frx, fry, lt, rt)
     }
 
@@ -1231,7 +1251,7 @@ class ControlsEngine(private val sink: ControlSink) {
                 it.pressed = true
                 val right = it.el.bind == ControlElement.Bind.PAD_STICK_RIGHT &&
                     !isKbm && profile?.template in ControlTemplates.fieldTemplates
-                it.turnRadius = if (right && camera != Camera.DRAG) min(width, height) * 0.155f else 0f
+                it.turnRadius = if (right && camera != Camera.DRAG) min(width, height) * 0.155f * (turnReach.coerceIn(60, 150) / 100f) else 0f
                 it.turning = it.turnRadius > 0f && camera == Camera.STICK
                 it.downX = x
                 it.downY = y
@@ -1284,22 +1304,48 @@ class ControlsEngine(private val sink: ControlSink) {
         flushPad()
     }
 
-    fun pointerMove(id: Int, x: Float, y: Float, now: Long) {
-        val held = items.firstOrNull { it.pointer == id }
+    private fun heldBy(id: Int): Item? {
+        for (i in items.indices) if (items[i].pointer == id) return items[i]
+        return null
+    }
+
+    /** Always forward movement. Return true when the overlay needs repainting. */
+    fun pointerMove(id: Int, x: Float, y: Float, now: Long): Boolean {
+        val held = heldBy(id)
         if (held != null) {
             val e = held.el
+            var redraw = false
             when {
-                held.isService -> held.pressed = held.hit(x, y, unit * 2f)  // sliding off cancels the tap
-                held.isStick -> updateStick(held, x, y)
+                held.isService -> {
+                    val inside = held.hit(x, y, unit * 2f)
+                    redraw = inside != held.pressed
+                    held.pressed = inside  // sliding off cancels the tap
+                }
+                held.isStick -> {
+                    val nx = held.nx
+                    val ny = held.ny
+                    val ox = held.ox
+                    val oy = held.oy
+                    val edge = held.edgeHeld
+                    updateStick(held, x, y)
+                    redraw = nx != held.nx || ny != held.ny || ox != held.ox || oy != held.oy || edge !== held.edgeHeld
+                }
                 held.isTouchpad -> {
+                    val turning = held.turning
+                    val nx = held.nx
+                    val ny = held.ny
                     moveCamera(held, x, y)
                     held.lastX = x
                     held.lastY = y
+                    // Swiping has static corners. Once the ring opens its knob follows the finger.
+                    redraw = turning != held.turning || (held.turning && (nx != held.nx || ny != held.ny))
                 }
                 held.isWheel -> {
+                    val old = held.sector
                     val dx = x - held.cx
                     val dy = y - held.cy
                     held.sector = if (hypot(dx, dy) < min(held.hw, held.hh) * 0.9f) -1 else ControlMath.sector(dx, dy, e.steps.size)
+                    redraw = old != held.sector
                 }
                 steering && e.bind == ControlElement.Bind.MOUSE_BUTTON -> {
                     // A finger that holds a mouse button and slides drags with it, unless another finger steers.
@@ -1337,11 +1383,12 @@ class ControlsEngine(private val sink: ControlSink) {
                     if (over != null) {
                         release(held, false, now)
                         press(over, id, x, y, now)
+                        redraw = true
                     }
                 }
             }
             flushPad()
-            return
+            return redraw
         }
         if (id == lookPointer) {
             val s = lookScale()
@@ -1350,21 +1397,23 @@ class ControlsEngine(private val sink: ControlSink) {
             lookX = x
             lookY = y
             if (dx != 0f || dy != 0f) sink.mouseMove(dx, dy)
-            return
+            return false
         }
         if (id == steerPointer || id == pairPointer) {
             steerMove(id, x, y, now)
-            return
+            return true
         }
         if (id == scrollPointer) {
             scrollBy(y - scrollLastY)
             scrollLastY = y
-            return
+            return true
         }
         if (id == cursorPointer && scrollPointer < 0) {
             if (cursorPending && hypot(x - cursorDownX, y - cursorDownY) > 2f * unit) pressCursorButton()
             moveCursorTo(x, y, now)
+            return true
         }
+        return false
     }
 
     fun pointerUp(id: Int, x: Float, y: Float, now: Long, cancelled: Boolean = false) {
@@ -1374,7 +1423,7 @@ class ControlsEngine(private val sink: ControlSink) {
     }
 
     private fun lift(id: Int, x: Float, y: Float, now: Long, cancelled: Boolean) {
-        items.firstOrNull { it.pointer == id }?.let {
+        heldBy(id)?.let {
             when {
                 it.isStick -> releaseStick(it)
                 it.isTouchpad -> {
@@ -1423,15 +1472,24 @@ class ControlsEngine(private val sink: ControlSink) {
     /**
      * The fingers Android reports now ([ids]). A finger the engine still counts but Android no longer lists never sent
      * its "up" (a gesture taken by the system, a lost event): whatever it held is let go, so nothing stays pressed.
+     * Return true if a lost finger was released and controls should be redrawn.
      */
-    fun syncPointers(ids: IntArray, now: Long) {
-        if (pointers.isEmpty()) return
-        val gone = pointers.filter { it !in ids }
+    fun syncPointers(ids: IntArray, now: Long, count: Int = ids.size): Boolean {
+        if (pointers.isEmpty()) return false
+        if (pointers.size == 1 && count == 1 && ids[0] in pointers) return false
+        fun missing(id: Int): Boolean {
+            for (i in 0 until count) if (ids[i] == id) return false
+            return true
+        }
+        // Snapshot only when we actually lost a pointer. lift() can mutate the set.
+        if (pointers.none { missing(it) }) return false
+        val gone = pointers.filter { missing(it) }
         for (id in gone) {
             pointers -= id
             lift(id, 0f, 0f, now, cancelled = true)
         }
         if (pointers.isEmpty() && cursorPointer == -2) cursorPointer = -1
+        return true
     }
 
     // ---------------------------------------------------------------- time

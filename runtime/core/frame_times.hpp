@@ -74,6 +74,7 @@ private:
 struct Summary {
     uint64_t frames = 0, gaps = 0;
     double avg_ms = 0, p50_ms = 0, p95_ms = 0, p99_ms = 0, max_ms = 0;
+    uint64_t ge25 = 0, ge50 = 0, ge100 = 0;  // cumulative slow intervals, histogram boundaries in ms
     double low1_fps = 0;        // the slowest hundredth of the frames as a frame rate (at least one frame)
     double near_median_pct = 0;  // frames within 2 ms of the median: how evenly they come
 };
@@ -113,6 +114,10 @@ inline Summary summarize(const Counts& c) {
     s.low1_fps = 1000.0 * static_cast<double>(slowest) / sum;
     uint64_t near = 0;
     for (uint32_t i = 0; i < kSteps; ++i) {
+        if (!c.n[i]) continue;
+        if (i >= step_of(25'000'000)) s.ge25 += c.n[i];
+        if (i >= step_of(50'000'000)) s.ge50 += c.n[i];
+        if (i >= step_of(100'000'000)) s.ge100 += c.n[i];
         const double d = step_ms(i) - s.p50_ms;
         if (d <= 2.0 && d >= -2.0) near += c.n[i];
     }
@@ -212,6 +217,8 @@ struct Facts {
     uint64_t present_call_ns = 0, latency_ns = 0;  // over `shown`: inside the call / from the game's commit to its return
     // Waits of the game's threads that the runtime caused.
     uint64_t gpu_wait_ns = 0, late_start_ns = 0, limit_ns = 0, image_wait_ns = 0;
+    uint64_t late_wakes = 0, limit_changes = 0;  // limiter wakes at least 1 ms late / user cap changes
+    int64_t last_thermal_ns = 0;  // last drawable paced with an active thermal cap
     uint64_t queue_lock_waits = 0, queue_lock_ns = 0;
     uint64_t wait_completed = 0, wait_completed_ns = 0;  // -waitUntilCompleted of the game
     uint64_t present_thread_cpu_ns = 0, present_thread_frames = 0;  // CPU time of the thread that presents
@@ -223,10 +230,24 @@ struct Facts {
     // encoders that went on without one behind the encoder before.
     uint64_t event_cuts = 0, event_uncut = 0, event_joined = 0, event_stood = 0, event_held_ns = 0;
     uint64_t barriers = 0, barriers_wide = 0, compute_joined = 0;
+    // ... by reason (BarrierSite, metal_runtime_core_formats_barriers.inl), and those left out or narrowed by MACHLATOR_SPARE_BARRIERS=1.
+    uint64_t barriers_by[9] = {}, barriers_spared = 0;
     uint64_t passes_joined = 0;  // MTLRenderCommandEncoders that went on in the pass before them (MACHLATOR_JOIN_PASSES)
     // Attachments of the render passes, area x texel: loaded, cleared, stored, dropped; of the stored ones those whose store
     // action was not known when the pass began. Bytes of blit encoders' copies.
     uint64_t att_load_bytes = 0, att_clear_bytes = 0, att_store_bytes = 0, att_drop_bytes = 0, att_late_bytes = 0, copy_bytes = 0;
+    // ... and what the game named for them before the pass ended: to keep, to drop.
+    uint64_t att_late_kept_bytes = 0, att_late_drop_bytes = 0;
+    // Render passes by what they have to do with the pass in front of them (pass_facts::Next); joined ones that had to begin
+    // their own after all; passes without a draw that clear nothing / something, and those of the latter whose images the next
+    // pass loads.
+    uint64_t pass_next[8] = {}, passes_parted = 0, passes_empty = 0, passes_cleared = 0, passes_fold = 0;
+    // Passes with depth alone, their draws and the vertices of the direct ones; those of them that a vertex function with
+    // outputs for a fragment stage draws without one, and vertices x such outputs. unread_trimmed: MACHLATOR_EMPTY_FRAGMENT=1.
+    uint64_t depth_passes = 0, depth_draws = 0, depth_verts = 0, unread_draws = 0, unread_verts = 0, unread_outputs = 0;
+    bool unread_trimmed = false;
+    // The part of gpu_busy_ns in command buffers whose submission waits for the swapchain image, and how many they are.
+    uint64_t gpu_screen_ns = 0, gpu_screen_n = 0;
     // Caches.
     uint64_t shaders_cached = 0, shaders_new = 0, shader_ns = 0;
     uint64_t pipelines_cached = 0, pipelines_new = 0, pipeline_ns = 0;

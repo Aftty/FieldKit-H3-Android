@@ -98,4 +98,3 @@ object CoverColors {
         return deep(average(0, half), 0.62f) to deep(average(half, px.size), 0.3f)
     }
 }
-

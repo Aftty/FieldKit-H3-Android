@@ -17,7 +17,11 @@
 //
 // Header-only and free of Android: tests/test_darwin/vsync_pacer_test.cpp runs it on the PC.
 
+#include <cerrno>
+#include <chrono>
 #include <cstdint>
+#include <thread>
+#include <time.h>
 
 namespace machlator::frameworks::vsync {
 
@@ -65,6 +69,23 @@ inline int64_t limit_slot(int64_t prev_ns, int64_t period_ns, int64_t now_ns, in
     if (prev_ns <= 0) return now_ns;
     const int64_t next = prev_ns + period_ns;
     return next < now_ns - make_up_ns ? now_ns - make_up_ns : next;
+}
+
+// Android and Linux steady_clock use CLOCK_MONOTONIC, also used for display link ticks.
+// Keep the absolute slot across scheduling delays and signals, without spinning.
+template <typename Wait>
+inline bool sleep_to_slot(int64_t now_ns, int64_t target_ns, Wait wait) {
+    if (now_ns >= target_ns) return false;
+    const timespec at{static_cast<time_t>(target_ns / 1'000'000'000), static_cast<long>(target_ns % 1'000'000'000)};
+    int rc;
+    do {
+        rc = wait(CLOCK_MONOTONIC, TIMER_ABSTIME, &at, nullptr);
+    } while (rc == EINTR);
+    if (rc != 0) {
+        // Keep the limiter and thermal guard even if absolute sleeps are unavailable.
+        std::this_thread::sleep_until(std::chrono::steady_clock::time_point{std::chrono::nanoseconds(target_ns)});
+    }
+    return true;
 }
 
 // How far apart a repeating NSTimer fires.

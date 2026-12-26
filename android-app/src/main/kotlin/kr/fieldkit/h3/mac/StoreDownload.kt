@@ -365,15 +365,22 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
      * Free bytes the destination must have for the rest of the download: the missing data, the copies made for links, a
      * margin. Data written over what a file already holds (an installed game being repaired) takes no new room.
      */
-    fun roomNeeded(plan: Plan, journal: Journal = readJournal(plan)): Long {
+    data class Storage(val remaining: Long, val room: Long) {
+        fun shortage(free: Long): Long = if (remaining == 0L) 0 else (room - free.coerceAtLeast(0)).coerceAtLeast(0)
+    }
+
+    /** A single journal traversal for the preview and for the worker's preflight. */
+    fun storage(plan: Plan, journal: Journal = readJournal(plan)): Storage {
         val there = plan.dest.isDirectory
         var need = 0L
+        var left = 0L
         plan.files.forEachIndexed { fi, f ->
             var missing = 0L
             f.chunks.forEachIndexed { ci, c -> if (key(fi, ci) !in journal.chunks) missing += c.size }
+            left += missing
             if (missing > 0) need += if (there) minOf(missing, (f.size - File(plan.dest, f.path).length()).coerceAtLeast(0)) else missing
         }
-        return need + plan.linkBytes + MARGIN
+        return Storage(left, need + plan.linkBytes + MARGIN)
     }
 
     /** Opens the journal for writing: a new one when there is none of this plan, a torn last line closed. */
@@ -482,14 +489,14 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             // what the folder already holds of these files is looked at, so that it is not downloaded a second time.
             if (!adopt(plan, journal, jf, { d, t -> progress(d, t, PHASE_ADOPT) }, stop)) return Outcome.PAUSED
         }
-        val need = roomNeeded(plan, journal)
+        val budget = storage(plan, journal)
         plan.dest.mkdirs()
         val free = plan.dest.usableSpace
-        if (remaining(plan, journal) > 0 && free < need) {
+        if (budget.shortage(free) > 0) {
             // A drive taken out since the look above answers 0 free bytes (user's log, 2026-12-13: "not enough room:
             // 25926165955 bytes needed, 0 free" for a drive that had been unplugged): said as what it is.
             StoragePaths.missingVolume(plan.dest.path)?.let { throw IllegalStateException(StoragePaths.NOT_CONNECTED + it) }
-            throw IllegalStateException("not enough room: $need bytes needed, $free free (the folder is there: ${plan.dest.isDirectory})")
+            throw IllegalStateException("not enough room: ${budget.room} bytes needed, $free free (the folder is there: ${plan.dest.isDirectory})")
         }
         for (d in plan.folders) {
             if (stop()) return Outcome.PAUSED
@@ -1407,6 +1414,38 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             if (parts.isEmpty() || parts.any { it == ".." || it.contains('\u0000') }) return null
             if (name.startsWith("/") || name.startsWith("\\") || (name.length > 1 && name[1] == ':')) return null
             return parts.joinToString("/")
+        }
+    }
+}
+
+/** Only predefined guidance can be displayed. Store or server messages can contain sensitive information. */
+internal enum class DownloadIssue(val help: String) {
+    SPACE("Free up storage and resume. Your downloaded files will be kept."),
+    DRIVE("Check that the destination is connected, writable and accessible to FieldKit."),
+    VERIFY("File verification failed. Check the drive and resume to retry."),
+    MEMORY("Close other apps before resuming the download."),
+    NETWORK("Check your Wi-Fi connection and resume the download."),
+    OTHER("Check storage and Steam access before resuming.");
+
+    companion object {
+        fun from(error: Throwable): DownloadIssue {
+            var cause: Throwable? = error
+            var network = false
+            repeat(6) {
+                val e = cause ?: return if (network) NETWORK else OTHER
+                val m = e.message.orEmpty()
+                when {
+                    e is OutOfMemoryError -> return MEMORY
+                    m.contains("not enough room") || m.contains("ENOSPC") || m.contains("No space left") -> return SPACE
+                    e is SecurityException || m.contains(StoragePaths.NOT_CONNECTED) || m.contains("EROFS") ||
+                        m.contains("EACCES") || m.contains("EIO (") || m.contains("could not be written") -> return DRIVE
+                    m.contains("checksum") || m.contains("do not match") || m.contains(StoreDownload.DRIVE_UNRELIABLE) -> return VERIFY
+                    e is java.net.SocketException || e is java.net.SocketTimeoutException ||
+                        e is java.net.UnknownHostException || m.contains("no content server") -> network = true
+                }
+                cause = e.cause
+            }
+            return if (network) NETWORK else OTHER
         }
     }
 }

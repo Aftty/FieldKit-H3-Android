@@ -10,7 +10,7 @@ object FieldControlSettings {
         val templates=ControlTemplates.fieldTemplates
         AlertDialog.Builder(host).setTitle(title).setItems(templates.values.toTypedArray()) { _,n ->
             launch(templates.keys.elementAt(n))
-        }.setNegativeButton("Cancel",null).show()
+        }.setNegativeButton(str(R.string.fk_cancel),null).show()
     }
 
     fun test(host:Activity, game:GameEntry?) {
@@ -20,12 +20,12 @@ object FieldControlSettings {
                 putExtra("template",template)
             })
         }
-        if(game!=null) launch(null) else choose(host,"Choose layout to test",::launch)
+        if(game!=null) launch(null) else choose(host,str(R.string.fk_choose_layout_to_test),::launch)
     }
 
     fun edit(host: Activity,game: GameEntry,refresh:()->Unit) {
         if(GameRemoval.gameRunning(host) || GameLibrary.select(host,game.id)==null) {
-            Toast.makeText(host,"Close the game first.",Toast.LENGTH_SHORT).show()
+            Toast.makeText(host,str(R.string.fk_close_the_game_first),Toast.LENGTH_SHORT).show()
             return
         }
         val live=LiveSettings.load(host)
@@ -51,11 +51,7 @@ object FieldControlSettings {
         }
         fun pick(title:String, labels:List<String>, at:Int):Spinner {
             label(title)
-            return Spinner(host).apply {
-                adapter=ArrayAdapter(host, android.R.layout.simple_spinner_dropdown_item,labels)
-                setSelection(at.coerceAtLeast(0))
-                body.addView(this,LinearLayout.LayoutParams(-1,dp(48)))
-            }
+            return FieldChoice(host,labels,at).also { body.addView(it,LinearLayout.LayoutParams(-1,-2)) }
         }
         fun adjust(title:String,lo:Int,hi:Int,now:Int):SeekBar {
             val caption=label("$title   $now%")
@@ -71,27 +67,30 @@ object FieldControlSettings {
                 body.addView(this,LinearLayout.LayoutParams(-1,dp(40)))
             }
         }
-        val layout=pick("Layout",profiles.map { it.name },profiles.indexOf(store.selected))
-        val mode=pick("Controller input",listOf("Automatic","Gamepad","Mouse and keyboard"),live.padMode.ordinal)
-        val enabled=toggle("Show touch controls",live.padEnabled)
-        val names=toggle("Show action labels",live.showPadNames)
-        val keys=toggle("Show button keys · A, B, X, Y, LT, RT",live.showPadKeys)
-        val opacity=adjust("Button opacity",20,100,live.padOpacity)
-        val size=adjust("Layout size",LiveSettings.PAD_SCALE_MIN,LiveSettings.PAD_SCALE_MAX,live.padScale)
-        val camera=pick("Camera controls",ControlsEngine.Camera.entries.map { it.label },live.fieldCamera.ordinal)
-        label("Swipe on the right to aim. Drag farther to keep turning. Release or return to the center to stop.")
-        val turn=adjust("Turn speed",20,200,live.turnSensitivity)
-        val look=adjust("Swipe sensitivity",20,300,live.lookSens)
-        val aim=adjust("Aim sensitivity multiplier",20,300,live.aimSens)
-        val gyro=pick("Gyro aiming",listOf("Off","While aiming","Always"),live.gyroMode)
-        val sensitivity=adjust("Gyro sensitivity",20,300,live.gyroSens)
-        val invert=toggle("Invert vertical gyro",live.gyroInvertY)
-        label("Hold B for 0.55 seconds to lock. Tap again to release. Change this in Edit buttons → Action → Hold to lock.")
-        val haptic=pick("Haptics",listOf("Off","Light","Strong"),live.padHaptics)
-        AlertDialog.Builder(host).setTitle("Controls").setView(ScrollView(host).apply { addView(body) })
-            .setNegativeButton("Cancel",null).setPositiveButton("Save") { _,_ ->
+        val layout=pick(str(R.string.fk_layout),profiles.map { it.name },profiles.indexOf(store.selected))
+        val mode=pick(str(R.string.fk_controller_input),listOf(str(R.string.fk_automatic),str(R.string.fk_gamepad),str(R.string.fk_mouse_and_keyboard)),live.padMode.ordinal)
+        val enabled=toggle(str(R.string.fk_show_touch_controls),live.padEnabled)
+        val names=toggle(str(R.string.fk_show_action_labels),live.showPadNames)
+        val keys=toggle(str(R.string.fk_show_button_keys_a_b_x),live.showPadKeys)
+        val opacity=adjust(str(R.string.fk_button_opacity),20,100,live.padOpacity)
+        val size=adjust(str(R.string.fk_layout_size),LiveSettings.PAD_SCALE_MIN,LiveSettings.PAD_SCALE_MAX,live.padScale)
+        val camera=pick(str(R.string.fk_camera_controls),ControlsEngine.Camera.entries.map { it.label },live.fieldCamera.ordinal)
+        label(str(R.string.fk_swipe_on_the_right_to_aim))
+        val turn=adjust(str(R.string.fk_turn_speed),20,200,live.turnSensitivity)
+        val reach=adjust(str(R.string.fk_turn_distance),60,150,live.turnReach)
+        val curve=adjust(str(R.string.fk_turn_acceleration),100,240,live.turnCurve)
+        label(str(R.string.fk_shorter_distance_needs_less_thumb_travel))
+        val look=adjust(str(R.string.fk_swipe_sensitivity),20,300,live.lookSens)
+        val aim=adjust(str(R.string.fk_aim_sensitivity_multiplier),20,300,live.aimSens)
+        val gyro=pick(str(R.string.fk_gyro_aiming),listOf(str(R.string.fk_off),str(R.string.fk_while_aiming),str(R.string.fk_always)),live.gyroMode)
+        val sensitivity=adjust(str(R.string.fk_gyro_sensitivity),20,300,live.gyroSens)
+        val invert=toggle(str(R.string.fk_invert_vertical_gyro),live.gyroInvertY)
+        label(str(R.string.fk_hold_b_for_seconds_to_lock))
+        val haptic=pick(str(R.string.fk_haptics),listOf(str(R.string.fk_off),str(R.string.fk_light),str(R.string.fk_strong)),live.padHaptics)
+        AlertDialog.Builder(host).setTitle(str(R.string.fk_controls)).setView(ScrollView(host).apply { addView(body) })
+            .setNegativeButton(str(R.string.fk_cancel),null).setPositiveButton(str(R.string.fk_save)) { _,_ ->
                 if (GameRemoval.gameRunning(host) || GameLibrary.current?.id!=game.id || ControlStore.changedElsewhere(host)) {
-                    Toast.makeText(host,"Settings changed. Open this screen again.",Toast.LENGTH_LONG).show()
+                    Toast.makeText(host,str(R.string.fk_settings_changed_open_this_screen_again),Toast.LENGTH_LONG).show()
                     return@setPositiveButton
                 }
                 store.select(profiles[layout.selectedItemPosition].id)
@@ -103,6 +102,8 @@ object FieldControlSettings {
                 live.padScale=size.progress
                 live.fieldCamera=ControlsEngine.Camera.entries[camera.selectedItemPosition]
                 live.turnSensitivity=turn.progress
+                live.turnReach=reach.progress
+                live.turnCurve=curve.progress
                 live.lookSens=look.progress
                 live.aimSens=aim.progress
                 live.gyroMode=gyro.selectedItemPosition

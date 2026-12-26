@@ -62,6 +62,9 @@ std::atomic<uint32_t> g_fps_limit{0};  // frames per second, 0 = off
 // The present period pace_next_drawable aims at (limit or battery saver, per drawable), 0 = no pacing. ADPF's target
 // (perf_hint::on_present, docs/runtime-audit.md V2).
 std::atomic<int64_t> g_paced_period_ns{0};
+// Detect late limiter wakeups and cap changes between the two samples of a report.
+std::atomic<uint64_t> g_late_wakes{0}, g_limit_changes{0};
+std::atomic<int64_t> g_last_thermal_ns{0};
 
 // Battery saver of the game's frame generation (MetalDebugOptions::mtlfx_fg_eco): the game frame period it asks for
 // now, 0 = none. Defined after the GPU statistics it reads.
@@ -177,17 +180,17 @@ void pace_next_drawable() {
     const bool mtlfx_fg = game_fg::active(now0);
     const bool fsr3_fg = limit != 0 && !mtlfx_fg && external_fg::active(now0);
     const bool fg = mtlfx_fg || fsr3_fg;
-    const int64_t eco_period = std::max<int64_t>(mtlfx_fg ? fg_eco::game_period_ns(now0) : 0,
-                                                 thermal_guard::game_period_ns(now0));
-    int64_t sleep_ns = 0;
+    const int64_t thermal_period = thermal_guard::game_period_ns(now0);
+    if (thermal_period) g_last_thermal_ns.store(now0, std::memory_order_relaxed);
+    const int64_t eco_period = std::max<int64_t>(mtlfx_fg ? fg_eco::game_period_ns(now0) : 0, thermal_period);
+    int64_t deadline_ns;
     {
         std::lock_guard lock(s_mtx);
         {
             // The panel's slider passes through every value on its way: one line a second at most.
             static uint32_t s_logged = 0;
             static int64_t s_logged_ns = 0;
-            const int64_t t = mono_now_ns();
-            if (limit != s_logged && t - s_logged_ns > 1'000'000'000LL) {
+            if (limit != s_logged && now0 - s_logged_ns > 1'000'000'000LL) {
                 if (limit) {
                     MLR_LOGI(kTag, "Frame rate limit: %u fps (%.2f ms per game frame; was %u)", limit, 1000.0 / limit,
                              s_logged);
@@ -195,7 +198,7 @@ void pace_next_drawable() {
                     MLR_LOGI(kTag, "Frame rate limit: off (was %u fps)", s_logged);
                 }
                 s_logged = limit;
-                s_logged_ns = t;
+                s_logged_ns = now0;
             }
             // Which frame generation the limit counts with (one line per change while a limit is set).
             static int s_fg_kind = 0;  // 0 none, 1 MetalFX frame interpolation, 2 FSR 3 frame generation
@@ -239,7 +242,7 @@ void pace_next_drawable() {
             }
             s_target_ns = 0;
             s_period_seen = 0;
-            sleep_ns = s_shown.slot(now, period, panel) - now;
+            deadline_ns = s_shown.slot(now, period, panel);
         } else {
             // A new limit, the first frame or a long gap (loading, pause): start the grid at "now" rather than racing
             // to catch up with frames that never happened.
@@ -251,13 +254,15 @@ void pace_next_drawable() {
                 return;
             }
             s_target_ns = frameworks::vsync::limit_slot(s_target_ns, period, now, fg ? 0 : period);
-            sleep_ns = s_target_ns - now;
+            deadline_ns = s_target_ns;
         }
+        if (deadline_ns <= now) return;
     }
-    if (sleep_ns > 0) {
-        const int64_t t0 = mono_now_ns();
-        std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
-        stage0::note_pace(stage0::kPaceFpsLimit, t0, mono_now_ns());
+    const int64_t t0 = mono_now_ns();
+    if (frameworks::vsync::sleep_to_slot(t0, deadline_ns, ::clock_nanosleep)) {
+        const int64_t woke = mono_now_ns();
+        if (woke - deadline_ns >= 1'000'000) g_late_wakes.fetch_add(1, std::memory_order_relaxed);
+        stage0::note_pace(stage0::kPaceFpsLimit, t0, woke);
     }
 }
 

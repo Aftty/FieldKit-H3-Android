@@ -116,6 +116,47 @@ static void pressure_blocks(machlator::gfx::vk::VkContext& ctx) {
     std::puts("Critical 8 MiB / warning 16 MiB image blocks, reuse and shutdown passed");
 }
 
+// Two neighbouring TLSF classes contain holes below the worst-case padded size.
+// The exact-size hole needs padding, but the slightly larger one is page aligned.
+static void aligned_holes(machlator::gfx::vk::VkContext& ctx) {
+    using namespace machlator::gfx::vk;
+    using P = machlator::darwin::MemoryPressure;
+    constexpr VkDeviceSize chunk = 2ULL << 20, page = 4096, hole = 4 * page, request = hole - 512;
+    GpuAllocator allocator(ctx);
+    idle_pressure.store(P::kCritical);
+    allocator.start();
+    auto image = [&](VkDeviceSize size, VkDeviceSize align = 256) {
+        GpuAllocator::Allocation v{};
+        const bool ok = allocator.allocate(GpuAllocator::kOptimal, 0, false, {size, align, 1}, v);
+        assert(ok && v.size == size && v.offset % align == 0);
+        return v;
+    };
+    const auto large = image(hole);
+    const auto separator = image(256);
+    const auto small = image(request);
+    const auto guard = image(chunk - hole - 256 - request);
+    GpuAllocator::Allocation rest[3]{};
+    for (auto& t : rest) t = image(chunk);
+    assert(allocator.take_window().free_bytes == 0 && small.offset == hole + 256);
+    allocator.release(small.handle);
+    allocator.release(large.handle);
+    const auto replacement = image(request, page);
+    assert(replacement.memory == large.memory && replacement.offset == large.offset);
+    const auto tail = image(512);
+    assert(tail.memory == large.memory && tail.offset == replacement.offset + request);
+    const auto stats = allocator.take_window();
+    assert(stats.block_bytes == 4 * chunk && stats.free_bytes == request && stats.largest_free == request);
+    allocator.release(replacement.handle);
+    allocator.release(tail.handle);
+    allocator.release(separator.handle);
+    allocator.release(guard.handle);
+    for (const auto& t : rest) allocator.release(t.handle);
+    allocator.shutdown();
+    idle_pressure.store(P::kNormal);
+    assert(made == freed);
+    std::puts("Reused a page-aligned hole in the next size class without growing the pool");
+}
+
 int main() {
     using namespace machlator::gfx::vk;
     using P = machlator::darwin::MemoryPressure;
@@ -164,4 +205,5 @@ int main() {
     std::puts("GPU reserve pressure, demand allocation, recovery and shutdown passed");
     image_ranges(ctx);
     pressure_blocks(ctx);
+    aligned_holes(ctx);
 }

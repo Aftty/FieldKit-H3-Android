@@ -1,0 +1,9 @@
+[package]
+name = "fieldkit-ko"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rpkg-rs = "=1.4.0"
+sha2 = "0.10"

@@ -23,8 +23,8 @@ object SteamStore {
     class Prepared(val game: SteamSession.Game, val branch: String, val steam: SteamDownload.Prepared, val exe: StoreDownload.Executable?,
                    /** The wrapper of a Windows game the file list shows (eON, Cider, Wine); null for none. */
                    val wrapper: WrapperCheck.Found?,
-                   val room: Long, val free: Long,
-                   /** Bytes not on disk yet (all of them for a new download). */ val remaining: Long) {
+                   val storage: StoreDownload.Storage) {
+        val remaining: Long get() = storage.remaining
         val plan: StoreDownload.Plan get() = steam.plan
     }
 
@@ -790,7 +790,8 @@ object SteamStore {
             }
             prep?.stage(StorePrep.Stage.ROOM)
             val journal = down.readJournal(plan)
-            val p = Prepared(game, branch, steam, exe, wrapper, down.roomNeeded(plan, journal), freeBytes(plan.dest), down.remaining(plan, journal))
+            val size = down.storage(plan, journal)
+            val p = Prepared(game, branch, steam, exe, wrapper, size)
             prep?.finish("${game.name} prepared")
             p
         }
@@ -848,7 +849,7 @@ object SteamStore {
     private const val PARALLEL = 1
 }
 
-private fun freeBytes(dir: File): Long {
+internal fun steamFreeBytes(dir: File): Long {
             if (StoragePaths.missingVolume(dir.path) != null) return 0L
             var d: File? = dir
             while (d != null && !d.exists()) d = d.parentFile

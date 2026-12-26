@@ -178,7 +178,9 @@ def link_and_strip(objs: list[Path], link_flags: list[str], name: str, version_n
     sym_dir = SYMBOLS_DIR / version_name
     sym_dir.mkdir(parents=True, exist_ok=True)
     unstripped = sym_dir / name
-    run([CLANGXX, TARGET, "-shared", *[str(o) for o in objs], *link_flags, "-o", unstripped])
+    # NDK r26 defaults to 4 KiB PT_LOAD alignment. ZIP alignment alone cannot change it.
+    run([CLANGXX, TARGET, "-shared", "-Wl,-z,max-page-size=16384,-z,common-page-size=16384",
+         *[str(o) for o in objs], *link_flags, "-o", unstripped])
     run([LLVM_STRIP, "--strip-unneeded", "-o", out, unstripped])
     print(f">> {name}: {out.stat().st_size} bytes in the APK, symbols in {unstripped}")
 
@@ -210,6 +212,22 @@ def build_sqlite(out: Path, version_name: str) -> None:
 
 
 
+def build_korean_converter(offline: bool) -> None:
+    """Build the offline converter as an executable PIE extracted by Android's package manager."""
+    target = "aarch64-linux-android"
+    folder = WORK / "converter"
+    linker = Path(CLANGXX).with_name("aarch64-linux-android31-clang")
+    env = TC.env()
+    env.update(CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=str(linker),
+               CC_aarch64_linux_android=str(linker),
+               AR_aarch64_linux_android=str(Path(CLANGXX).with_name("llvm-ar")),
+               CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384,-z,common-page-size=16384")
+    run(["cargo", "build", "--locked", "--release", "--target", target, "--target-dir", folder,
+         "--manifest-path", ROOT / "pc/korean/Cargo.toml", *(["--offline"] if offline else [])], env=env)
+    run([LLVM_STRIP, "--strip-unneeded", "-o", WORK / "lib/arm64-v8a/libfieldkitko.so",
+         folder / target / "release/fieldkit-ko"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-download", action="store_true")
@@ -227,6 +245,7 @@ def main():
     (WORK / "lib" / "arm64-v8a").mkdir(parents=True)
     (WORK / "assets" / "licenses").mkdir(parents=True)
 
+    build_korean_converter(args.no_download)
     # 1. Build libmachlator.so (arm64-v8a). The source list is android-app/CMakeLists.txt (add_library(machlator ...)):
     # a file added there is built here too, so the two build descriptions cannot drift apart.
     common_flags = [

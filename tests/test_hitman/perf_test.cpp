@@ -198,6 +198,32 @@ static void lines() {
         CHECK(value(replay, "frame", "held_by") == "limit");
     }
 
+    // Use rendered intervals, even if twice as many pictures were presented. Thresholds are
+    // inclusive. A second or longer remains a gap. Catch a temporary cap between snapshots.
+    {
+        auto before = a, after = b;
+        before.f.fps_limit = after.f.fps_limit = 60;
+        before.f.late_wakes = 3;
+        after.f.late_wakes = 5;
+        after.game = counts_of({{16.67, 1790}, {24.99, 2}, {25, 3}, {50, 2}, {100, 1}, {1000, 1}});
+        after.shown = counts_of({{8.33, 3600}});
+        auto replay = performance_lines("30s", before, after, {}, true);
+        CHECK(value(replay, "frame_budget", "frames") == "1798");
+        CHECK(value(replay, "frame_budget", "ge25") == "6" && value(replay, "frame_budget", "ge50") == "3");
+        CHECK(value(replay, "frame_budget", "ge100") == "1" && value(replay, "frame", "gaps") == "1");
+        CHECK(value(replay, "frame_budget", "wake1") == "2");
+        CHECK(value(replay, "frame_budget", "capped") == "0" && value(replay, "frame_budget", "changed") == "0");
+        after.f.last_thermal_ns = before.f.now_ns + 1;
+        after.f.limit_changes = 2;
+        after.f.generated_by_game = 10;
+        after.f.generated_by_runtime = 4;
+        replay = performance_lines("30s", before, after, {}, true);
+        CHECK(value(replay, "frame_budget", "capped") == "1" && value(replay, "frame_budget", "changed") == "1");
+        CHECK(value(replay, "frame_budget", "generated") == "14");
+        for (const auto& row : replay) CHECK(reads(row));
+        CHECK(value(performance_lines("10min", before, after, {}, false), "frame_budget", "frames") == "(no line)");
+    }
+
     // Thirty seconds of the picture the phone showed: 960x540 held to 30 fps.
     b.game = b.shown = counts_of({{33.33, 890}, {41.0, 10}});
     b.f.limit_ns = 900 * 12 * static_cast<uint64_t>(kMs);
@@ -216,7 +242,7 @@ static void lines() {
     x.top_thread = "render", x.top_thread_pct = 54;
     x.scene = {960, 540, 80};
     std::vector<std::string> l = performance_lines("30s", a, b, x, true);
-    CHECK(l.size() == 12);
+    CHECK(l.size() == 16);
     CHECK(value(l, "render", "skipped") == "20" && value(l, "cache", "draws_skipped") == "529");
     CHECK(value(l, "render", "waits") == "2" && value(l, "render", "wait_ms") == "3.0");
     CHECK(value(l, "render", "deferred") == "42" && value(l, "render", "samplers_run") == "7");
@@ -402,16 +428,102 @@ static void gpu_units() {
         return std::string();
     };
     CHECK(find("gpu_sync") == "stage=performance check=gpu_sync span=30s cuts=2.00 uncut=1.00 joined=1.00 stood=2.00 held_ms=2.00 "
-                              "barriers=100.0 wide=40.0 compute_joined=4.0 passes_joined=0.0 gap_ms=unsupported cut_ms=unsupported outside_ms=unsupported");
+                              "barriers=100.0 wide=40.0 compute_joined=4.00 passes_joined=0.0 gap_ms=unsupported cut_ms=unsupported outside_ms=unsupported");
     CHECK(find("bandwidth") == "stage=performance check=bandwidth span=30s basis=attachments load=1.0 clear=0.0 store=2.0 dropped=0.0 "
                                "store_unnamed=0.5 copies=0.0 sampled=unsupported counters=unsupported unit=MiB");
+    // What the passes could share, depth without readers, stores named late, the screen's image: in every run.
+    for (int i = 0; i < 8; ++i) b.f.pass_next[i] = 25u * (i + 1);
+    b.f.passes_joined = 25, b.f.passes_parted = 5, b.f.passes_empty = 50, b.f.passes_cleared = 75, b.f.passes_fold = 1;
+    CHECK(find("gpu_joins") == "stage=performance check=gpu_joins span=30s apart=1.00 other=2.00 ready=3.00 clears=4.00 undefined=5.00 dropped=6.00 "
+                               "shape=7.00 special=8.00 joined=1.00 parted=0.20 empty=2.00 clear_only=3.00 clear_folds=0.04");
+    CHECK(find("gpu_depth") == "stage=performance check=gpu_depth span=30s passes=0.00 draws=0.0 kverts=0.0 unread_draws=0.0 unread_kverts=0.0 "
+                               "unread_outputs=0.00 trimmed=0");
+    b.f.depth_passes = 100, b.f.depth_draws = 25 * 900, b.f.depth_verts = 25 * 1'500'000, b.f.unread_draws = 25 * 700;
+    b.f.unread_verts = 25 * 1'200'000, b.f.unread_outputs = 25 * 1'200'000 * 5 / 2, b.f.unread_trimmed = true;
+    CHECK(find("gpu_depth") == "stage=performance check=gpu_depth span=30s passes=4.00 draws=900.0 kverts=1500.0 unread_draws=700.0 "
+                               "unread_kverts=1200.0 unread_outputs=2.50 trimmed=1");
+    b.f.att_late_kept_bytes = 25ull << 18, b.f.att_late_drop_bytes = 25ull << 18;
+    CHECK(find("gpu_stores") == "stage=performance check=gpu_stores span=30s basis=attachments unnamed=0.5 kept=0.2 dropped=0.2 unit=MiB");
+    CHECK(find("gpu_queue") == "stage=performance check=gpu_queue span=30s busy_ms=unsupported screen_ms=0.00 screen_submits=0.00");
+    b.f.gpu_busy_ns = 25 * 24'000'000ull, b.f.gpu_screen_ns = 25 * 3'500'000ull, b.f.gpu_screen_n = 25;
+    CHECK(find("gpu_queue") == "stage=performance check=gpu_queue span=30s busy_ms=24.00 screen_ms=3.50 screen_submits=1.00");
+    {
+        // The longest there can be still fits.
+        game::PerfSample big = b;
+        for (uint64_t& v : big.f.pass_next) v = 25u * 9'999;
+        big.f.passes_joined = big.f.passes_parted = big.f.passes_empty = big.f.passes_cleared = big.f.passes_fold = 25u * 9'999;
+        for (const std::string& one : game::performance_lines("600s", a, big, x, true)) CHECK(one.size() <= trace::kMaxText);
+    }
     x.gpu = r;
     CHECK(find("gpu_sync").ends_with("gap_ms=5.50 cut_ms=1.50 outside_ms=2.00"));
+    // One in 50 frames is there to be seen: it used to be written as 0.0.
+    b.f.compute_joined = 1;
+    CHECK(find("gpu_sync").find("compute_joined=0.04 ") != std::string::npos);
+    for (int i = 0; i < 9; ++i) b.f.barriers_by[i] = 25u * (i + 1);
+    b.f.barriers_spared = 50;
+    CHECK(find("gpu_barriers") == "stage=performance check=gpu_barriers span=30s compute=1.00 compute_in=2.00 finish=3.00 start=4.00 copy_in=5.00 "
+                                  "copies=6.00 layout=7.00 init=8.00 host=9.00 spared=2.00");
+    x.gpu = {};
+    CHECK(find("gpu_barriers").empty());  // only with the check on
+}
+
+// Samples that are not there must not read as short times.
+static void gpu_samples() {
+    using perf::GpuBefore, perf::GpuLoss, perf::UnitKind;
+    const auto pass = [](double at, uint32_t chunk = 0) { return unit(UnitKind::kPass, 1, true, 1280, 720, 9, at, 1, chunk); };
+    const auto copy = [](double at, bool empty) {
+        perf::GpuUnit u = unit(UnitKind::kCopy, 0, false, 0, 0, 0, at, 0.5);
+        u.empty = empty;
+        return u;
+    };
+    const auto run = [](double at, bool first, bool joined = false, uint32_t chunk = 0) {
+        perf::GpuUnit u = unit(UnitKind::kDispatch, 0, false, 64, 1, 1, at, 0.5, chunk);
+        u.first = first, u.joined = joined;
+        return u;
+    };
+    perf::GpuFrames sum;
+    const auto add = [&](std::vector<perf::GpuUnit> units, double ms, bool whole = true) {
+        std::vector<perf::GpuBuffer> f(1);
+        f[0].end_ns = ms * 1e6, f[0].units = std::move(units), f[0].repeats = 1;
+        sum.add(f, 1920, 1080, whole);
+    };
+    // A buffer of the frame is missing; timestamps that stand still; nothing but those: no milliseconds at all.
+    add({pass(0)}, 5, false);
+    add({pass(0)}, 0);
+    sum.lost(GpuLoss::kUnits);
+    sum.lost(GpuLoss::kSlots, 3);
+    perf::GpuReport r = sum.take();
+    r.state = perf::GpuReport::State::kOn, r.every = 16;
+    std::vector<std::string> l = game::gpu_pass_lines("30s", r), m = game::gpu_sample_lines("30s", r);
+    CHECK(l.size() == 1 && l[0] == "stage=performance check=gpu_pass span=30s basis=timestamps every=16 frames=0");
+    CHECK(m.size() == 1 && m[0] == "stage=performance check=gpu_samples span=30s every=16 frames=0 partial=1 flat=1 late=0 units=1 slots=3 unread=0");
+
+    using B = GpuBefore;
+    const auto n = [&](B w) { return r.before[static_cast<size_t>(w)]; };
+    add({run(0, true), run(1, false), copy(2, true), run(3, true), copy(4, false), copy(5, true), run(6, true), run(6.5, false), run(7, true), run(7.5, true, true), run(8, true),
+         pass(9), copy(10, true), run(11, true), run(12, true, false, 1), unit(UnitKind::kUpscale, 0, false, 0, 0, 0, 13, 1, 1), run(14, true, false, 1)}, 16);
+    r = sum.take();
+    CHECK(r.frames == 1 && r.partial == 0 && r.encoders == 9 && r.dispatches == 11 && r.repeats == 1);
+    CHECK(n(B::kStart) == 1 && n(B::kEmpty) == 1 && n(B::kCopy) == 1 && n(B::kJoined) == 1 && n(B::kMissed) == 1 && n(B::kPass) == 1 &&
+          n(B::kCut) == 1 && n(B::kOther) == 1 && n(B::kCopiesOpen) == 1);
+    CHECK(r.class_n[static_cast<size_t>(perf::GpuClass::kCopy)] == 1);  // the empty ones are no copies
+    double all = r.gap_ns + r.cut_ns + r.outside_ns;
+    for (const double ns : r.class_ns) all += ns;
+    CHECK(near(all, r.span_ns, 1));
+
+    CHECK(game::gpu_sample_lines("30s", {}).empty());
+    r.state = perf::GpuReport::State::kUnsupported;
+    CHECK(game::gpu_sample_lines("30s", r).empty());
+    r.state = perf::GpuReport::State::kOn, r.every = 100000, r.frames = 1;
+    for (uint64_t& v : r.before) v = 99;  // each a frame
+    r.encoders = r.concurrent = r.repeats = 99, r.dispatches = 999;
+    for (const std::string& one : game::gpu_sample_lines("600s", r)) CHECK(one.size() <= trace::kMaxText);
 }
 
 int main() {
     times();
     gpu_units();
+    gpu_samples();
     where();
     rendering();
     scene();

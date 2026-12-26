@@ -395,24 +395,35 @@ class ControlPainter(private val context: Context) {
         }
     }
 
-    /** Settings gear: an eight-tooth outline with a hub, drawn (no glyph: fonts differ per device). */
+    // Keep the gear geometry across stick updates. Its colour still follows the current press.
+    private val gear = Path()
+    private var gearX = 0f
+    private var gearY = 0f
+    private var gearRadius = Float.NaN
+
     private fun drawGear(canvas: Canvas, c: ControlsEngine.Item) {
         val ro = min(c.hw, c.hh) * 0.6f
-        val ri = ro * 0.72f
-        val teeth = 8
-        val step = (2.0 * PI / teeth).toFloat()
-        path.reset()
-        for (i in 0 until teeth) {
-            val a = i * step
-            val pts = arrayOf(a - step * 0.30f to ri, a - step * 0.17f to ro, a + step * 0.17f to ro, a + step * 0.30f to ri)
-            for ((j, p) in pts.withIndex()) {
-                val x = c.cx + cos(p.first) * p.second
-                val y = c.cy + sin(p.first) * p.second
-                if (i == 0 && j == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        if (c.cx != gearX || c.cy != gearY || ro != gearRadius) {
+            gearX = c.cx
+            gearY = c.cy
+            gearRadius = ro
+            val ri = ro * 0.72f
+            val teeth = 8
+            val step = (2.0 * PI / teeth).toFloat()
+            gear.reset()
+            for (i in 0 until teeth) {
+                val a = i * step
+                for (j in 0..3) {
+                    val angle = a + step * when (j) { 0 -> -0.30f; 1 -> -0.17f; 2 -> 0.17f; else -> 0.30f }
+                    val radius = if (j == 0 || j == 3) ri else ro
+                    val x = c.cx + cos(angle) * radius
+                    val y = c.cy + sin(angle) * radius
+                    if (i == 0 && j == 0) gear.moveTo(x, y) else gear.lineTo(x, y)
+                }
             }
+            gear.close()
         }
-        path.close()
-        canvas.drawPath(path, stroke)
+        canvas.drawPath(gear, stroke)
         canvas.drawCircle(c.cx, c.cy, ro * 0.30f, stroke)
     }
 
@@ -535,8 +546,12 @@ class ControlPainter(private val context: Context) {
         val x1 = it.cx + it.hw
         val y0 = it.cy - it.hh
         val y1 = it.cy + it.hh
-        for ((x, sx) in listOf(x0 to 1f, x1 to -1f)) {
-            for ((y, sy) in listOf(y0 to 1f, y1 to -1f)) {
+        for (i in 0..1) {
+            val x = if (i == 0) x0 else x1
+            val sx = if (i == 0) 1f else -1f
+            for (j in 0..1) {
+                val y = if (j == 0) y0 else y1
+                val sy = if (j == 0) 1f else -1f
                 path.reset()
                 path.moveTo(x, y + sy * l)
                 path.lineTo(x, y + sy * r)
@@ -589,6 +604,16 @@ class ControlPainter(private val context: Context) {
         am = keep
     }
 
+    private var dpadWidth = Float.NaN
+    private var dpadCorners: CornerPathEffect? = null
+
+    private inline fun forEachArm(d: ControlsEngine.Item, draw: (Float, Float, Boolean) -> Unit) {
+        draw(0f, -1f, d.ny > 0.5f)
+        draw(0f, 1f, d.ny < -0.5f)
+        draw(-1f, 0f, d.nx < -0.5f)
+        draw(1f, 0f, d.nx > 0.5f)
+    }
+
     /** A d-pad: one cross; the arm (or two, on a diagonal) under the finger fills with the accent. */
     private fun drawDpad(canvas: Canvas, d: ControlsEngine.Item) {
         val el = d.el
@@ -601,17 +626,18 @@ class ControlPainter(private val context: Context) {
         path.lineTo(d.cx + a, d.cy + r); path.lineTo(d.cx - a, d.cy + r); path.lineTo(d.cx - a, d.cy + a)
         path.lineTo(d.cx - r, d.cy + a); path.lineTo(d.cx - r, d.cy - a); path.lineTo(d.cx - a, d.cy - a)
         path.close()
-        val round = CornerPathEffect(a * 0.5f)
-        fill.pathEffect = round
-        stroke.pathEffect = round
+        if (a != dpadWidth) {
+            dpadWidth = a
+            dpadCorners = CornerPathEffect(a * 0.5f)
+        }
+        fill.pathEffect = dpadCorners
+        stroke.pathEffect = dpadCorners
         fill.color = if (preview) c(WHITE, 0x2B) else c(GLASS, 0x73)
         canvas.drawPath(path, fill)
         fill.pathEffect = null
         // Arms: up, down, left, right as (direction x, direction y on screen, pressed).
-        val arms = arrayOf(
-            Triple(0f, -1f, d.ny > 0.5f), Triple(0f, 1f, d.ny < -0.5f), Triple(-1f, 0f, d.nx < -0.5f), Triple(1f, 0f, d.nx > 0.5f))
-        for ((ux, uy, on) in arms) {
-            if (!on) continue
+        forEachArm(d) { ux, uy, on ->
+            if (!on) return@forEachArm
             fill.color = c(accent, 0xEB)
             val x0 = d.cx + ux * a
             val y0 = d.cy + uy * a
@@ -626,7 +652,7 @@ class ControlPainter(private val context: Context) {
         stroke.pathEffect = null
         // The arrow of each arm.
         val t = a * 0.46f
-        for ((ux, uy, on) in arms) {
+        forEachArm(d) { ux, uy, on ->
             val mx = d.cx + ux * (r + a) / 2f
             val my = d.cy + uy * (r + a) / 2f
             path.reset()

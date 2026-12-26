@@ -22,7 +22,9 @@ std::atomic<uint32_t> g_next{0};
 std::mutex g_mtx;
 std::unordered_map<uint64_t, std::unique_ptr<GpuMarks>> g_submitted MLR_GUARDED_BY(g_mtx);  // by submit_seq
 std::vector<perf::GpuBuffer> g_frame MLR_GUARDED_BY(g_mtx);                                 // the one being put together
+bool g_frame_whole MLR_GUARDED_BY(g_mtx) = true;  // none of its buffers is missing
 uint64_t g_frame_no MLR_GUARDED_BY(g_mtx) = 0;
+uint64_t g_closed_no MLR_GUARDED_BY(g_mtx) = 0;  // the last one summed up
 uint64_t g_frame_t0 MLR_GUARDED_BY(g_mtx) = 0;
 perf::GpuFrames g_sum MLR_GUARDED_BY(g_mtx);
 
@@ -56,7 +58,8 @@ void init(VkDevice dev) {
 
 // Records a timestamp into `cmd` (outside a render pass). The place in `marks.slots`.
 uint32_t mark(GpuMarks& marks, VkCommandBuffer cmd) {
-    const uint32_t slot = g_next.fetch_add(1, std::memory_order_relaxed) % kSlots;
+    const uint32_t at = g_next.fetch_add(1, std::memory_order_relaxed), slot = at % kSlots;
+    if (marks.slots.empty()) marks.first_at = at;
     vkCmdResetQueryPool(cmd, g_pool, slot, 1);
     vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_pool, slot);
     marks.slots.push_back(slot);
@@ -78,7 +81,11 @@ void drop(MlrMTLCommandBuffer* cb) { delete std::exchange(cb->gpu_marks, nullptr
 // The caller has recorded the barriers the unit needs and holds the target's RecGuard; `cmd.raw`: a barrier still owed stays so.
 perf::GpuUnit* begin(MlrMTLCommandBuffer* cb, perf::UnitKind kind) {
     GpuMarks& m = *cb->gpu_marks;
-    if (m.open || m.units.size() >= kMaxUnits) return nullptr;
+    if (m.open) return nullptr;
+    if (m.units.size() >= kMaxUnits) {
+        m.full = true;
+        return nullptr;
+    }
     GpuMarks::Unit u;
     u.unit.kind = kind;
     u.unit.chunk = cb->chunk_n;
@@ -92,6 +99,8 @@ void end(MlrMTLCommandBuffer* cb) {
     if (!m.open) return;
     cb->cmd.end_pass();  // left open for the next encoder (pass_join), which did not go on with it
     m.open = false;
+    m.units.back().unit.empty = (cb->cmd.untaken & CmdHandle::kNoCopy) != 0;
+    cb->cmd.untaken &= static_cast<uint8_t>(~CmdHandle::kNoCopy);
     m.units.back().end = mark(m, cb->cmd.raw);
 }
 void end_open(MlrMTLCommandBuffer* cb) {
@@ -132,7 +141,12 @@ void dispatch_begin(MlrMTLComputeCommandEncoder* enc) {
     GpuMarks& m = *cb->gpu_marks;
     if (m.open && enc->concurrent && m.units.back().unit.kind == perf::UnitKind::kDispatch) return;
     end(cb);
-    begin(cb, perf::UnitKind::kDispatch);
+    const bool went_on = std::exchange(m.went_on, false);
+    if (perf::GpuUnit* const u = begin(cb, perf::UnitKind::kDispatch)) {
+        u->first = std::exchange(m.encoder, enc) != enc;
+        u->joined = went_on;
+        u->concurrent = enc->concurrent;
+    }
 }
 void dispatch_end(MlrMTLComputeCommandEncoder* enc, uint64_t w, uint64_t h) {
     MlrMTLCommandBuffer* const cb = enc->cmd_buf;
@@ -151,7 +165,7 @@ void dispatch_end(MlrMTLComputeCommandEncoder* enc, uint64_t w, uint64_t h) {
 void copies_begin(MlrMTLCommandBuffer* cb) {
     if (__builtin_expect(cb->gpu_marks == nullptr, 1)) return;
     end(cb);
-    begin(cb, perf::UnitKind::kCopy);
+    if (begin(cb, perf::UnitKind::kCopy)) cb->cmd.untaken |= CmdHandle::kNoCopy;
 }
 
 // What was recorded since the last unit was one of this kind (the engines of MetalFX, the present).
@@ -159,7 +173,10 @@ void since_last(MlrMTLCommandBuffer* cb, perf::UnitKind kind, uint32_t w, uint32
     if (__builtin_expect(cb->gpu_marks == nullptr, 1)) return;
     end(cb);
     GpuMarks& m = *cb->gpu_marks;
-    if (m.units.size() >= kMaxUnits) return;
+    if (m.units.size() >= kMaxUnits) {
+        m.full = true;
+        return;
+    }
     GpuMarks::Unit u;
     u.unit.kind = kind;
     u.unit.chunk = cb->chunk_n;
@@ -181,14 +198,20 @@ void on_end(MlrMTLCommandBuffer* cb) {
 void on_submit(MlrMTLCommandBuffer* cb) {
     if (__builtin_expect(cb->gpu_marks == nullptr, 1)) return;
     std::lock_guard lock(g_mtx);
-    if (g_submitted.size() >= 1024) g_submitted.clear();  // their completions never came
+    if (g_submitted.size() >= 1024) {  // their completions never came
+        g_sum.lost(perf::GpuLoss::kUnread, g_submitted.size());
+        g_submitted.clear();
+        g_frame_whole = false;
+    }
     g_submitted[cb->submit_seq].reset(std::exchange(cb->gpu_marks, nullptr));
 }
 
 void close_frame_locked() MLR_REQUIRES(g_mtx) {
     const uint64_t size = g_drawable_size.load(std::memory_order_relaxed);
-    g_sum.add(g_frame, static_cast<uint32_t>(size >> 32), static_cast<uint32_t>(size));
+    g_sum.add(g_frame, static_cast<uint32_t>(size >> 32), static_cast<uint32_t>(size), g_frame_whole);
     g_frame.clear();
+    g_frame_whole = true;
+    g_closed_no = g_frame_no;
 }
 
 // Completion thread, after the command buffer's fence signalled.
@@ -199,25 +222,36 @@ void on_done(uint64_t submit_seq) {
     if (it == g_submitted.end()) return;
     const std::unique_ptr<GpuMarks> m = std::move(it->second);
     g_submitted.erase(it);
+    if (!g_frame.empty() && m->frame > g_frame_no) close_frame_locked();
+    if (m->frame <= g_closed_no || (!g_frame.empty() && m->frame < g_frame_no)) return g_sum.lost(perf::GpuLoss::kLate);
     std::vector<uint64_t> at(m->slots.size());
-    for (size_t i = 0; i < at.size(); ++i) {
+    perf::GpuLoss loss = perf::GpuLoss::kNone;
+    if (m->full) loss = perf::GpuLoss::kUnits;
+    // A slot that went to a later buffer can hold that one's time already, and says it is available.
+    else if (at.size() < 2 || g_next.load(std::memory_order_relaxed) - m->first_at > kSlots) loss = perf::GpuLoss::kSlots;
+    for (size_t i = 0; loss == perf::GpuLoss::kNone && i < at.size(); ++i) {
         uint64_t got[2] = {};
         if (vkGetQueryPoolResults(g_vk->device(), g_pool, m->slots[i], 1, sizeof(got), got, sizeof(got),
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != VK_SUCCESS || got[1] == 0) {
-            return;  // the slot went to a later buffer: left out
+            loss = perf::GpuLoss::kUnread;
         }
         at[i] = got[0] & g_mask;
     }
-    if (at.size() < 2) return;
-    if (!g_frame.empty() && m->frame != g_frame_no) close_frame_locked();
     if (g_frame.empty()) {
         g_frame_no = m->frame;
-        g_frame_t0 = at.front();
+        g_frame_t0 = at.empty() ? 0 : at.front();
+    }
+    if (loss != perf::GpuLoss::kNone) {  // the frame's time without this buffer would look like a short frame
+        g_sum.lost(loss);
+        g_frame_whole = false;
+        g_frame.emplace_back();
+        return;
     }
     const auto ns = [&at, t0 = g_frame_t0](uint32_t i) { return static_cast<double>((at[i] - t0) & g_mask) * g_period_ns; };
     perf::GpuBuffer b;
     b.begin_ns = ns(0);
     b.end_ns = ns(static_cast<uint32_t>(at.size() - 1));
+    b.repeats = m->repeats;
     b.units.reserve(m->units.size());
     for (GpuMarks::Unit& u : m->units) {
         if (u.end == 0) continue;  // never ended
@@ -243,10 +277,21 @@ perf::GpuReport take() {
 }
 }  // namespace gpu_pass
 
+// `cb`'s last command is a barrier that puts everything before everything behind it.
+void note_behind_all(MlrMTLCommandBuffer* cb) {
+    if (spare_barriers() || cb->gpu_marks) cb->cmd.untaken |= CmdHandle::kBehindAll;
+}
+// Is it still? Asked in front of a wide barrier, before the handle is taken.
+bool repeats_barrier(MlrMTLCommandBuffer* cb) {
+    if (__builtin_expect((cb->cmd.untaken & CmdHandle::kBehindAll) == 0, 1)) return false;
+    if (cb->gpu_marks) ++cb->gpu_marks->repeats;
+    return true;
+}
+
 // Bytes of the attachments the render passes load, clear, keep and drop: area x texel, uncompressed, each once. What the GPU
 // really moves (compression, overdraw, textures it samples) no counter here says.
 namespace pass_bytes {
-std::atomic<uint64_t> g_load{0}, g_clear{0}, g_store{0}, g_drop{0}, g_late{0}, g_copied{0};
+std::atomic<uint64_t> g_load{0}, g_clear{0}, g_store{0}, g_drop{0}, g_late{0}, g_late_kept{0}, g_late_drop{0}, g_copied{0};
 
 uint64_t texel(VkFormat f) {
     uint32_t bytes = 0;
@@ -262,8 +307,16 @@ void copied(VkFormat f, const VkExtent3D& e, uint32_t layers = 1) {
     copied(uint64_t{(e.width + dim.width - 1) / dim.width} * ((e.height + dim.height - 1) / dim.height) * e.depth * layers * bytes);
 }
 // Stored because the game names the store action only when the pass ends (MTLStoreActionUnknown).
-void late(VkFormat f, const VkExtent2D& area, uint32_t layers) {
-    g_late.fetch_add(uint64_t{area.width} * area.height * std::max(1u, layers) * texel(f), std::memory_order_relaxed);
+// `slot`: the colour attachment, or the last one for depth.
+void late(MlrMTLRenderCommandEncoder* enc, uint32_t slot, VkFormat f, const VkExtent2D& area, uint32_t layers) {
+    const uint64_t bytes = uint64_t{area.width} * area.height * std::max(1u, layers) * texel(f);
+    g_late.fetch_add(bytes, std::memory_order_relaxed);
+    enc->late_bytes[slot] = bytes;
+}
+// The game names it. The pass has begun: what is stored stays as it is, this only says what tiles would have had to write.
+void named(MlrMTLRenderCommandEncoder* enc, uint64_t slot, uint64_t action) {
+    if (!enc || slot >= std::size(enc->late_bytes) || action == 4) return;
+    (action == 0 ? g_late_drop : g_late_kept).fetch_add(std::exchange(enc->late_bytes[slot], 0), std::memory_order_relaxed);
 }
 template <class Attachments>
 void pass(const Attachments& ads, const VkExtent2D& area, uint32_t layers) {

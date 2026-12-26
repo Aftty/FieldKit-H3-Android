@@ -234,13 +234,28 @@ enum BarrierSite : size_t {
     kBarXferBetween,    // transfer -> transfer between overlapping blit copies
     kBarImageLayout,    // single image layout transitions (blit encoders, mipmaps, fallback images)
     kBarInitBatch,      // init batch (texture creation / replaceRegion uploads): opening, image work, closing
+    kBarDispatchHost,   // host -> compute: what kBarDispatchFull becomes behind a barrier that ordered the rest (spare_barriers)
     kBarSiteCount
 };
 constexpr const char* kBarrierSiteNames[kBarSiteCount] = {"dispatch c->c", "dispatch after other work",
                                                           "compute/blit finish", "cmdbuf start", "blit in",
-                                                          "blit between copies", "image layout", "init batch"};
+                                                          "blit between copies", "image layout", "init batch",
+                                                          "dispatch after host writes"};
 // Counted per thread (HotStat kHotBarrier0 + site; also kHotXferBarriersSkipped, kHotVbCalls, kHotVbBindings).
 static_assert(kBarSiteCount == kHotBarrierSites, "HotStat barrier range must match BarrierSite");
+// MACHLATOR_SPARE_BARRIERS=1: a wide barrier with no command between it and one that ordered the same already is left out, or
+// keeps only the part the other lacks (the host's writes), and a blit encoder that records nothing does not end a run of
+// compute encoders. Off by default, to compare. Turnip makes one flush of barriers with nothing between them as it is, so
+// fewer commands here need not mean less GPU time. Who knows that nothing was recorded: CmdHandle::untaken.
+bool spare_barriers() {
+    static const bool s_on = [] {
+        const char* v = std::getenv("MACHLATOR_SPARE_BARRIERS");
+        const bool on = v && v[0] == '1';
+        if (on) MLR_LOGI(kTag, "Barriers that repeat the one in front of them are left out (MACHLATOR_SPARE_BARRIERS=1)");
+        return on;
+    }();
+    return s_on;
+}
 inline void count_barrier(BarrierSite s) { hot_add(kHotBarrier0 + static_cast<uint32_t>(s)); }
 
 // Several layout transitions (and the memory barrier after them) as one vkCmdPipelineBarrier. The upscaler and frame

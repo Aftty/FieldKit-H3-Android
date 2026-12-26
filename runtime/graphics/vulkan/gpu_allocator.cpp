@@ -167,12 +167,8 @@ struct GpuAllocator::Pool {
             if (!b.sl_bitmap[fl]) b.fl_bitmap &= ~(1u << fl);
         }
     }
-    // A free range of block `b` of at least `need` bytes (good fit: the first non-empty class whose every range is
-    // large enough).
-    static Node* find_free(const Block& b, VkDeviceSize need) {
-        if (need >= (VkDeviceSize{1} << kSmallLog)) need += (VkDeviceSize{1} << (fls64(need) - kSlLog)) - 1;
-        unsigned fl = 0, sl = 0;
-        mapping(need, fl, sl);
+    // Advance (fl, sl) to the first occupied size class at or above it.
+    static Node* first_free(const Block& b, unsigned& fl, unsigned& sl) {
         if (fl >= kFl) return nullptr;
         uint32_t slm = b.sl_bitmap[fl] & (~0u << sl);
         if (!slm) {
@@ -181,18 +177,21 @@ struct GpuAllocator::Pool {
             fl = static_cast<unsigned>(__builtin_ctz(flm));
             slm = b.sl_bitmap[fl];
         }
-        return b.heads[fl][static_cast<unsigned>(__builtin_ctz(slm))];
+        sl = static_cast<unsigned>(__builtin_ctz(slm));
+        return b.heads[fl][sl];
     }
-    // Worst-case alignment padding and rounding up to a TLSF class can skip a perfectly fitting
-    // hole (e.g. the last 8 MiB of a 32 MiB image block). Before moving on to the next block,
-    // try a bounded number of ranges in the request's own class using their actual offsets.
+    // Worst-case alignment padding may skip several classes. Try up to four
+    // actual offsets across them before moving on to a less full block.
     static Node* close_fit(const Block& b, VkDeviceSize size, VkDeviceSize align) {
         unsigned fl = 0, sl = 0;
         mapping(size, fl, sl);
-        if (fl >= kFl) return nullptr;
-        Node* n = b.heads[fl][sl];
-        for (unsigned i = 0; n && i < 4; ++i, n = n->next_free) {
-            if (n->size >= size && round_up(n->off, align) - n->off <= n->size - size) return n;
+        unsigned left = 4;
+        while (Node* n = first_free(b, fl, sl)) {
+            for (; n; n = n->next_free) {
+                if (n->size >= size && round_up(n->off, align) - n->off <= n->size - size) return n;
+                if (--left == 0) return nullptr;
+            }
+            ++sl;
         }
         return nullptr;
     }
@@ -230,12 +229,24 @@ struct GpuAllocator::Pool {
     // A range of `size` bytes at `align` from the fullest block that has one; the block's free space and place are
     // updated.
     Node* take(VkDeviceSize size, VkDeviceSize align) MLR_REQUIRES(mtx) {
-        const VkDeviceSize need = size + (align > kGranule ? align - kGranule : 0);
+        // Blocks are ordered by free bytes. Skip the full prefix under the pool lock.
+        if (blocks.empty() || blocks.back()->free_bytes < size) return nullptr;
+        auto it = blocks.begin();
+        if ((*it)->free_bytes < size) {
+            it = std::lower_bound(it, blocks.end(), size, [](const auto& b, VkDeviceSize bytes) {
+                return b->free_bytes < bytes;
+            });
+        }
+        // Round the worst-case padded request up to a class whose entire list fits.
+        VkDeviceSize need = size + (align > kGranule ? align - kGranule : 0);
+        if (need >= (VkDeviceSize{1} << kSmallLog)) need += (VkDeviceSize{1} << (fls64(need) - kSlLog)) - 1;
+        unsigned fl = 0, sl = 0;
+        mapping(need, fl, sl);
         Node* n = nullptr;
-        for (const auto& b : blocks) {
-            if (b->free_bytes < size) continue;
-            if ((n = find_free(*b, need)) != nullptr) break;
-            if ((n = close_fit(*b, size, align)) != nullptr) break;
+        for (; it != blocks.end(); ++it) {
+            unsigned first = fl, second = sl;
+            if ((n = first_free(**it, first, second)) != nullptr) break;
+            if ((n = close_fit(**it, size, align)) != nullptr) break;
         }
         if (!n) return nullptr;
         Block* blk = n->block;
@@ -277,12 +288,13 @@ struct GpuAllocator::Pool {
     }
     VkDeviceSize largest_free() MLR_REQUIRES(mtx) {
         VkDeviceSize best = 0;
-        for (const auto& b : blocks) {
-            if (!b->fl_bitmap || b->free_bytes <= best) continue;
-            const unsigned fl = fls64(b->fl_bitmap);
-            for (unsigned sl = 0; sl < kSl; ++sl) {
-                for (Node* n = b->heads[fl][sl]; n; n = n->next_free) best = std::max(best, n->size);
-            }
+        for (auto it = blocks.rbegin(); it != blocks.rend(); ++it) {
+            const Block& b = **it;
+            if (b.free_bytes <= best) break;
+            if (!b.fl_bitmap) continue;
+            const unsigned fl = fls64(b.fl_bitmap);
+            const unsigned sl = fls64(b.sl_bitmap[fl]);
+            for (Node* n = b.heads[fl][sl]; n; n = n->next_free) best = std::max(best, n->size);
         }
         return best;
     }
@@ -808,7 +820,8 @@ GpuAllocator::Stats GpuAllocator::take_window() {
                 s.used_bytes += p->used_bytes;
                 s.free_bytes += p->free_bytes;
                 s.live += p->live;
-                s.largest_free = std::max<uint64_t>(s.largest_free, p->largest_free());
+                const VkDeviceSize largest = p->largest_free();
+                s.largest_free = std::max<uint64_t>(s.largest_free, largest);
                 for (const auto& b : p->blocks) {
                     if (b->map) s.mapped_block_bytes += b->size;
                 }
@@ -840,7 +853,7 @@ GpuAllocator::Stats GpuAllocator::take_window() {
                                   static_cast<unsigned long long>(p->block_bytes >> 20), sparse, empty,
                                   static_cast<double>(p->used_bytes) / (1024.0 * 1024.0),
                                   static_cast<double>(p->free_bytes) / (1024.0 * 1024.0),
-                                  static_cast<double>(p->largest_free()) / (1024.0 * 1024.0));
+                                  static_cast<double>(largest) / (1024.0 * 1024.0));
                     s.per_pool += t;
                 }
                 p->w_allocs = p->w_frees = p->w_reserve_blocks = p->w_game_blocks = p->w_game_block_ns = 0;

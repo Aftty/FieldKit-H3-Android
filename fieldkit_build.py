@@ -43,9 +43,9 @@ unsigned.write_bytes((w/'base.apk').read_bytes())
 
 with zipfile.ZipFile(unsigned,'a',zipfile.ZIP_DEFLATED) as o, zipfile.ZipFile(w/'dex.zip') as d:
     libs = [native / ('lib' + name + '.so') for name in
-            ('machlator','mlr_fsr4lite','mlr_steamhost','mlr_vkhook','mlr_sqlite3')]
+            ('machlator','mlr_fsr4lite','mlr_steamhost','mlr_vkhook','mlr_sqlite3','fieldkitko')]
     for lib in libs + steam_libs.native_for_apk(download=not args.offline):
-        o.write(lib, 'lib/arm64-v8a/' + lib.name)
+        o.write(lib, 'lib/arm64-v8a/' + lib.name, compress_type=zipfile.ZIP_STORED)
     services = {}
     for lib in jars:
         with zipfile.ZipFile(lib) as z:
@@ -58,6 +58,7 @@ with zipfile.ZipFile(unsigned,'a',zipfile.ZIP_DEFLATED) as o, zipfile.ZipFile(w/
         o.writestr(name,data)
     o.writestr('assets/licenses/Steam-LIBRARIES.txt',steam_libs.NOTICE)
     for source, dest in [('COPYING','GPL-3.0'),('LICENSE','Machlator-MIT'),('THIRD_PARTY_NOTICES.md','Notices'),
+                         ('pc/korean/THIRD_PARTY_NOTICES.txt','Korean-converter'),
                          ('runtime/third_party/fsr3/LICENSE.txt','FSR3'),
                          ('runtime/third_party/ffx_api/LICENSE.md','FidelityFX-API'),
                          ('runtime/third_party/fsr4lite/AMD-FidelityFX-SDK-MIT.txt','AMD'),
@@ -78,6 +79,12 @@ env.setdefault('FIELDKIT_STORE_PASS','android')
 out=w/f'FieldKit-H3-{version}.apk'
 run(bt/'apksigner','sign','--ks',key,'--ks-pass','env:FIELDKIT_STORE_PASS','--out',out,w/'aligned.apk')
 run(bt/'apksigner','verify','--verbose',out)
+run(bt/'zipalign','-c','-P','16','4',out)
 fieldkit_core.verify(out, record)
+with zipfile.ZipFile(out) as apk:
+    tool = apk.read("lib/arm64-v8a/libfieldkitko.so")
+    if (tool != (native/'libfieldkitko.so').read_bytes() or tool[16:20] != b'\x03\x00\xb7\x00'
+            or b'/system/bin/linker64\0' not in tool or b'FKKO matched=' not in tool):
+        raise ValueError("Missing or invalid offline Android ARM64 converter")
 
 print('Verified',out,record['sha256'])

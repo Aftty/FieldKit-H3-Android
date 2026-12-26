@@ -32,19 +32,37 @@ private fun testCatalogue() {
     check(OverlayModel.items(OverlaySection.PICTURE,OTHER).none { it.id=="frame_gen" }, "no unsupported frame generation")
 }
 
+private const val perf = "FKH3 stage=performance check="
+private const val frame = "${perf}frame span=30s secs=30 fps=17.1 out_fps=34.2 avg_ms=58.35 p50_ms=57.8 p95_ms=69.9 p99_ms=78.2 max_ms=79.4 low1_fps=12.7 frames=515 gaps=0 limit=120 held_by=gpu"
+private const val gpu = "${perf}gpu span=30s busy_pct=96 busy_ms=39.06 basis=timestamps submits=2.2 draws=2989 dispatches=106 passes=41.8 passes_split=1.4 clock=unsupported"
+private const val thermal = "${perf}thermal span=30s status=moderate headroom=0.95 cap=30 period_ms=33.3"
+private const val sync = "${perf}gpu_sync span=30s cuts=0.00 uncut=0.02 joined=0.00 stood=0.00 held_ms=0.00 barriers=110.5 wide=39.8 compute_joined=0.03 passes_joined=0.0 gap_ms=unsupported cut_ms=unsupported outside_ms=unsupported"
+private const val barriers = "${perf}gpu_barriers span=30s compute=55.00 compute_in=9.00 finish=20.00 start=8.00 copy_in=4.00 copies=2.00 layout=6.00 init=1.00 host=0.00 spared=0.00"
+private const val joins = "${perf}gpu_joins span=30s apart=20.00 other=16.50 ready=1.20 clears=0.10 undefined=0.10 dropped=0.10 shape=0.00 special=0.00 joined=0.00 parted=0.00 empty=0.00 clear_only=1.00 clear_folds=0.50"
+private const val depth = "${perf}gpu_depth span=30s passes=6.00 draws=900.0 kverts=1500.0 unread_draws=700.0 unread_kverts=1200.0 unread_outputs=2.50 trimmed=0"
+private const val queue = "${perf}gpu_queue span=30s busy_ms=24.70 screen_ms=3.50 screen_submits=1.00"
+private const val stores = "${perf}gpu_stores span=30s basis=attachments unnamed=56.2 kept=40.0 dropped=10.0 unit=MiB"
+private const val bandwidth = "${perf}bandwidth span=30s basis=attachments load=219.6 clear=120.8 store=340.4 dropped=0.0 store_unnamed=139.0 copies=0.3 sampled=unsupported counters=unsupported unit=MiB"
+private const val pacing = "${perf}pacing span=30s limit_ms=0.00 gpu_wait_ms=41.47 image_wait_ms=0.04 late_start_ms=0.00 even_pct=26 out_even_pct=26"
+private const val pass = "${perf}gpu_pass span=30s "
+private const val total = "${pass}basis=timestamps every=16 frames=30 span_ms=39.00 shadow=3.01"
+private const val part = "${pass}part=2 post=1.23 between=4.56"
+private const val top = "${pass}top=1 class=post ms=1.21 times=1.0 size=1920x1080 colours=4 depth=1 draws=14 id=123456abcdff"
+private const val samples = "${perf}gpu_samples span=30s every=16 frames=30 partial=0 flat=0 late=0 units=0 slots=0 unread=0"
+private const val compute = "${perf}gpu_compute span=30s frames=30 encoders=12.00 concurrent=3.00 dispatches=84.00 start=3.00 pass=7.00 copy=1.00 cut=0.00 other=0.00 empty=1.00 copies_open=0.00 missed=0.00 joined=0.00 repeats=4.00"
+
 private fun testSummary() {
     val old="MACHLATOR_RENDER_CHECK=60\nMACHLATOR_TOP_MIP_MARK=1\nMACHLATOR_SHARED_EVENT_ORDER=1\nMACHLATOR_LIGHT_CHECK=30\nMACHLATOR_EMPTY_FRAGMENT=1"
-    val base=FieldRun.environment(-1,11084,old,false).toSet()
+    check(FieldRun.scriptEnvironment(old.lines()).isEmpty(),"strip legacy diagnostics")
+    val base=FieldRun.environment(-1,11084,GpuTrial.BASE).toSet()
     eq(base, setOf("MACHLATOR_SHARED_EVENT_ORDER=1","MACHLATOR_TEXTURE_MAX=512","MACHLATOR_H3_COMPLETE_DRAWS=1","MACHLATOR_UPLOAD_SNAPSHOT=commit"), "no inherited debug flags")
-    eq(FieldRun.environment(-1,11084,old,true).toSet()-base,setOf("MACHLATOR_GPU_PASS_CHECK=1"),"timing is opt-in")
-    check("MACHLATOR_TEXTURE_MAX=0" in FieldRun.environment(0,11084,null,false),"explicit texture size")
+    eq(FieldRun.environment(-1,11084,GpuTrial.TIMING).toSet()-base,setOf("MACHLATOR_GPU_PASS_CHECK=1"),"timing is opt-in")
+    check("MACHLATOR_TEXTURE_MAX=0" in FieldRun.environment(0,11084,GpuTrial.BASE),"explicit texture size")
 
     val text=SessionSummary.format(sequenceOf(
         "private player details",
-        "FKH3 stage=performance check=frame span=30s fps=17.1 out_fps=34.2 p95_ms=69.9 other=private",
-        "FKH3 stage=performance check=gpu span=30s busy_pct=100 busy_ms=58.35",
-        "FKH3 stage=performance check=gpu_pass span=30s top=1 class=scene ms=16.5",
-        "FKH3 stage=performance check=gpu_pass span=30s top=2 class=private ms=8.5",
+        frame, gpu, total, part, top.replace("1.21","16.5"),
+        top.replace("top=1","top=2").replace("class=post","class=private"),
         "FKH3 stage=memory check=residency unit=MiB run_gpu=3548 run_available_min=928"))
     check("17.1 FPS" in text && "34.2 FPS" in text,"rendered and displayed rates are distinct")
     check("private" !in text && "16.5 ms" in text && "3548 MiB" in text,"only approved fields")
@@ -416,7 +434,327 @@ private fun testGesture() {
     eq(OverlayGesture.sheetWidthDp(280), 280, "a tiny screen: no wider than the screen")
 }
 
+private fun testHudRows() {
+    val visible = mutableSetOf(HudItem.FPS, HudItem.FRAME_TIME)
+    val cache = HudRows { it in visible }
+    val rows = cache.get(HudGroup.FRAMES)
+    eq(rows, HudGroup.FRAMES.shown { it in visible }, "initial frame rows")
+    cache.presenceChanged(HudItem.FRAME_TIME)
+    check(cache.get(HudGroup.FRAMES) === rows, "fixed item changes reuse the same layout")
+    visible.add(HudItem.GENERATED)
+    cache.presenceChanged(HudItem.GENERATED)
+    eq(cache.get(HudGroup.FRAMES), HudGroup.FRAMES.shown { it in visible }, "generation starts")
+    visible.remove(HudItem.GENERATED)
+    cache.presenceChanged(HudItem.GENERATED)
+    eq(cache.get(HudGroup.FRAMES), rows, "generation stops")
+    visible.clear()
+    cache.reset()
+    check(cache.get(HudGroup.FRAMES).isEmpty(), "turn HUD off")
+    for (item in HudItem.entries) check(HudGroup.of(item).runs.any { item in it.items }, "item group $item")
+}
+
+private fun testGraphicsAutosave() {
+    // The previous run used the same resolution with a 60 FPS cap.
+    val start = GraphicsSelection(540,512,GpuTrial.Settings(GpuTrial.BASE,60,0,0))
+    val changes = mutableListOf<GraphicsSelection>()
+    var fail = false
+    val editor = GraphicsSelection.Editor(start) {
+        if (!fail) changes.add(it)
+        !fail
+    }
+    check(editor.save(start) && changes.isEmpty(),"initial spinner callbacks leave the file alone")
+    val preset = FieldPreset.BATTERY
+    val battery = start.copy(height=preset.height,options=start.options.copy(fps=preset.fps))
+    check(editor.save(battery),"battery preset without a separate save button")
+    check(editor.save(battery) && editor.save(battery),"spinner callback and immediate tab exit")
+    eq(changes,listOf(start.copy(options=start.options.copy(fps=30))),"540p 60 to 540p 30 in a single edit")
+    val manual = battery.copy(options=battery.options.copy(fps=0))
+    val hd = manual.copy(height=720)
+    val adaptive = hd.copy(options=hd.options.copy(floor=540))
+    val texture = adaptive.copy(textureMax=1024)
+    val timing = texture.copy(options=GpuTrial.TIMING.settings(GpuTrial.Save.CURRENT,0,540,0))
+    for (edit in listOf(manual,hd,adaptive,texture,timing)) {
+        check(editor.save(edit) && changes.last()==edit,"manual graphics edit $edit")
+    }
+    eq(timing.options,GpuTrial.Settings(GpuTrial.TIMING,0,0,0),"comparison saves fixed resolution")
+    fail=true
+    check(!editor.save(start),"failure is visible to the launcher")
+    fail=false
+    check(editor.save(start) && changes.last()==start,"retry after a failed write")
+    val before = changes.size
+    check(editor.save(start,explicit=true) && changes.size==before+1,"explicit baseline still applies")
+
+    val dir = java.nio.file.Files.createTempDirectory("fieldkit-graphics").toFile()
+    try {
+        val file = File(dir,"live_settings.properties")
+        file.writeText("fps_limit=60\npad_scale=80\n")
+        val known = SettingsFile.read(file)
+        val next = SettingsFile.read(file).apply { setProperty("fps_limit",battery.options.fps.toString()) }
+        check(SettingsFile.merge(file,next,known),"replace existing settings")
+        eq(SettingsFile.read(file).getProperty("fps_limit"),"30","game process reopens the new cap")
+        eq(SettingsFile.read(file).getProperty("pad_scale"),"80","control settings survive")
+        val blocked = File(dir,"blocked").apply { mkdir() }
+        check(!SettingsFile.merge(blocked,next,known) && blocked.isDirectory,"failed rename preserves destination")
+    } finally {
+        dir.deleteRecursively()
+    }
+}
+
+private fun testFieldGraphics() {
+    eq(FieldPreset.entries.map { it.height to it.fps },
+        listOf(540 to 30, 720 to 30, 720 to 60, 1080 to 30), "graphics profiles")
+    for(p in FieldPreset.entries) eq(FieldPreset.match(p.height,p.fps),p,"preset selection")
+    eq(FieldPreset.match(900,60),null,"manual choice")
+    eq(GpuTrial.read(null,true),GpuTrial.TIMING,"migrate timing preference")
+    eq(GpuTrial.read("BASE",true),GpuTrial.BASE,"explicit choice wins")
+    eq(GpuTrial.read("TU_DEBUG=gmem",true),GpuTrial.BASE,"invalid trial")
+    val debug="TU_DEBUG=gmem\nMACHLATOR_GPU_PASS_CHECK=1\nMACHLATOR_JOIN_PASSES=1"
+    check(FieldRun.scriptEnvironment(debug.lines()+listOf("MACHLATOR_SPARE_BARRIERS=1","TU_AUTOTUNE_ALGO=profiled","KEEP=1")) == listOf("KEEP=1"),"clear script conflicts")
+    val base = FieldRun.environment(512,11084,GpuTrial.BASE).toList()
+    val overrides = GpuTrial.entries.mapNotNull { it.env?.substringBefore('=') }
+    eq(overrides.distinct().size,GpuTrial.entries.size-1,"one unique override per non-baseline choice")
+    check(base.none { it.substringBefore('=') in overrides },"no comparison override in A")
+    for (t in GpuTrial.entries) {
+        eq(FieldRun.environment(512,11084,t).toList(),base+listOfNotNull(t.env),"isolated trial $t")
+    }
+    check(FieldAdaptive.create(1080,0)==null && FieldAdaptive.create(720,720)==null &&
+        FieldAdaptive.create(900,720,540)==null && FieldAdaptive.create(540,540)==null,"disabled and invalid floors")
+    fun FieldAdaptive.tick(t:Int,h:Int=1080,fps:Long=210,gpu:Int=96,free:Long=3000,heat:Int=0,
+                           w:Int=h*16/9,frames:Long=20L*t+1,active:Boolean=true,draws:Long=45000) =
+        sample(t*1000L,active,frames,fps,draws,30,gpu,free,false,heat,w,h)
+    val a=FieldAdaptive.create(1080,540)!!
+    for(t in 0..5) eq(a.tick(t),null,"wait for sustained pressure")
+    val down=FieldAdaptive.Change(FieldAdaptive.Status.REQUEST,1080,900,FieldAdaptive.Cause.GPU)
+    eq(a.tick(6),down,"request one step")
+    eq(a.tick(7,900),down.copy(status=FieldAdaptive.Status.APPLIED),"wait for drawable")
+    for(t in 8..38) eq(a.tick(t,900,300,45),null,"cooldown and recovery")
+    eq(a.tick(39,900,300,45),FieldAdaptive.Change(FieldAdaptive.Status.REQUEST,900,1080,FieldAdaptive.Cause.RECOVER),"recover")
+    val ignored=FieldAdaptive.create(1080,720)!!
+    for(t in 0..6) ignored.tick(t)
+    for(t in 7..13) eq(ignored.tick(t,900,w=1200),null,"wrong aspect never acknowledged")
+    eq(ignored.tick(14),down.copy(status=FieldAdaptive.Status.ROLLBACK),"timeout")
+    check(ignored.stopped && !ignored.awaitingSize,"stop after timeout")
+    for(t in 15..24) eq(ignored.tick(t),null,"no retry")
+    val pause=FieldAdaptive.create(1080,720)!!
+    for(t in 0..6) pause.tick(t)
+    eq(pause.tick(7,active=false)?.status,FieldAdaptive.Status.ROLLBACK,"cancel on pause")
+    val steady=FieldAdaptive.create(1080,720,720)!!
+    for(t in 0..10) eq(steady.tick(t,720),null,"floor respected")
+    for(case in listOf("menu","stale","thermal","low","hot","memory")) {
+        val policy=FieldAdaptive.create(1080,720)!!
+        val changes=(0..8).mapNotNull {
+            when(case) {
+                "menu" -> policy.tick(it,draws=10)
+                "stale" -> policy.tick(it,frames=1)
+                "thermal" -> policy.tick(it,heat=3)
+                "low" -> policy.tick(it,free=700)
+                "hot" -> policy.tick(it,heat=2)
+                else -> policy.tick(it,gpu=70,free=1000)
+            }
+        }
+        eq(changes.map { it.cause },when(case) {
+            "hot" -> listOf(FieldAdaptive.Cause.THERMAL)
+            "memory" -> listOf(FieldAdaptive.Cause.MEMORY)
+            else -> emptyList()
+        },"adaptive guard $case")
+    }
+    eq(FieldAdaptive.parse(down.log()),down,"adaptive log")
+    eq(FieldAdaptive.parse(down.copy(to=540).log()),null,"reject skipped step")
+    val report=SessionSummary.collect(sequenceOf(
+        down.log(), frame, gpu,
+        "FKH3 stage=performance check=upscale span=30s kind=none drawable=1920x1080",
+        sync, bandwidth, total, part, top,
+        "${pass}top=2 class=compute ms=2.32 times=1.0 size=unsupported draws=0 id=many",
+        top.replace("top=1","top=9"),
+        top.replace("top=1","top=3").replace("id=123456abcdff","id=private")))
+    check("GPU timestamps" in report.text && "basis=timestamps" in report.gpu && "Drawable  1920x1080" in report.text, "timed run")
+    check("Requested" in report.text && "110.5" in report.text && "340.4" in report.text,"resolution, sync and attachments")
+    check("shadow 3.01" in report.text && "between 4.56" in report.text && "1.21 ms" in report.text,"pass continuation")
+    check("gap_ms=unsupported" in report.gpu && "part=2" in report.gpu && "top=1" in report.gpu && "top=2" in report.gpu &&
+        "top=9" !in report.gpu && "private" !in report.gpu+report.text,"bounded safe copy")
+    val stale=SessionSummary.collect(sequenceOf(frame, "${pass}basis=unsupported", part, top, samples, compute))
+    eq(stale.gpu,"$frame\n${pass}basis=unsupported","ignore orphan parts and unsupported samples")
+    check("unsupported" in stale.text && "1.21 ms" !in stale.text,"unsupported timing")
+}
+
+private fun testSixty() {
+    for (trial in GpuTrial.entries) {
+        eq(trial.settings(GpuTrial.Save.BASELINE_60,30,540,2),GpuTrial.Settings(GpuTrial.BASE,60,0,0),
+            "60 FPS A clears every comparison, scaling and generation from $trial")
+    }
+    eq(GpuTrial.BASE.settings(GpuTrial.Save.CURRENT,30,540,2),GpuTrial.Settings(GpuTrial.BASE,30,540,2),
+        "ordinary save keeps frame cap, scaling and generation")
+    val header = frame.replace("limit=120","limit=60").replace("out_fps=34.2","out_fps=17.1")
+    val cpu = "${perf}cpu span=30s thread_ms=12.12 cores=2.73 top=private top_pct=43 lock_ms=0.002 locks=5 wait_done_ms=0.10 wait_done=3"
+    val budget = "${perf}frame_budget span=30s target=60 frames=515 ge25=510 ge50=435 ge100=0 wake1=5 capped=0 changed=0 generated=0"
+    val cool = thermal.replace("cap=30","cap=off")
+    val lines = listOf(header,cpu,gpu,cool,sync,bandwidth,pacing,budget)
+    val report = SessionSummary.collect(lines.asSequence())
+    eq(report.gpu,lines.joinToString("\n").replace(" top=private",""),"drop CPU thread name before sharing")
+    check("12.12 ms" in report.text && "515 rendered" in report.text && "Incomplete" !in report.text &&
+        "private" !in report.text && "Exclude" !in report.text,"60 FPS intervals and CPU")
+    eq(SessionSummary.collect(report.gpu.lineSequence()).gpu,report.gpu,"sanitized CPU row round trip")
+    for (bad in listOf(budget.replace("target=60","target=30"),budget.replace("515","516"),budget.replace("510","516"),
+        budget.replace("435","511"),budget.replace("ge100=0","ge100=436"),budget.replace("wake1=5","wake1=NaN"),
+        budget.replace("changed=0","changed=2"),budget.dropLast(1),budget+" token=private",cpu+" path=private",
+        cpu.replace("locks=5","locks=-1"),cpu.replace("12.12","private"))) {
+        eq(SessionSummary.collect(sequenceOf(header,bad)).gpu,header,"drop invalid 60 FPS row")
+    }
+    eq(SessionSummary.collect(sequenceOf(frame,budget)).gpu,frame,"budget cannot cross 60 FPS boundary")
+    val four = (1..4).flatMap { id -> lines.map { it.replace("wake1=5","wake1=$id") } }
+    val recent = SessionSummary.collect(four.asSequence()).gpu
+    eq(recent.split("\n\n"),(2..4).map { report.gpu.replace("wake1=5","wake1=$it") },"keep CPU and budget in their own windows")
+    val missing = SessionSummary.collect((lines + header).asSequence()).text.substringBefore("\n\n")
+    check("frame_budget" in missing && "12.12" !in missing && "515 rendered" !in missing,"no stale samples")
+    for (flag in listOf("capped","changed","generated")) {
+        val text = SessionSummary.collect(sequenceOf(header,cool,budget.replace("$flag=0","$flag=1"))).text
+        check("Exclude" in text,"skip $flag when comparing performance")
+    }
+    stringsLanguage = "ko"
+    val ko = SessionSummary.collect((listOf(GpuTrial.TIMING.record())+lines).asSequence())
+    check("렌더링 간격 515건" in ko.text && "FPS를 비교에서 제외" in ko.text && "43%" in ko.text, "Korean timing run")
+    eq(ko.gpu,report.gpu,"same counters in either language")
+    stringsLanguage = "en"
+}
+
+private fun testGpuCandidates() {
+    val trial = GpuTrial.EMPTY_FRAGMENT
+    val flag = "MACHLATOR_EMPTY_FRAGMENT=1"
+    eq(trial.ordinal,GpuTrial.SPARE.ordinal+1,"new trial appended after existing choices")
+    eq(trial.env,flag,"empty fragment opt-in")
+    eq(trial.label,"Reduce shadow vertex work","English comparison name")
+    check("unverified" in trial.hint && "back to A" in trial.hint,"English warning and rollback")
+    eq(GpuTrial.read(null,false),GpuTrial.BASE,"no trial on first launch")
+    val base = FieldRun.environment(512,11084,GpuTrial.BASE)
+    eq(FieldRun.applied(base + flag),trial,"recognise applied empty fragment flag")
+    eq(FieldRun.applied(base + flag + "MACHLATOR_GPU_PASS_CHECK=1"),null,"reject empty fragment with D")
+    eq(GpuTrial.read(trial.name,true),trial,"explicit comparison wins over legacy timing")
+    val record = "${perf}gpu_options trial=EMPTY_FRAGMENT shared=1 complete=1 spare=unset"
+    eq(trial.record(),record,"record empty fragment trial")
+    check(flag in SessionSummary.collect(sequenceOf(record)).applied.orEmpty(),"recognise applied empty fragment trial")
+    val baseline = trial.settings(GpuTrial.Save.BASELINE,60,540,2)
+    val clean = FieldRun.scriptEnvironment(GpuTrial.entries.mapNotNull { it.env } + "MACHLATOR_SHADER_MATH=old") +
+        FieldRun.environment(512,11084,baseline.trial)
+    eq(clean,base.toList(),"A strips inherited comparisons")
+    check(flag !in clean && FieldRun.applied(clean.toTypedArray()) == GpuTrial.BASE,"A clears empty fragment")
+
+    val estimate = gpu.replace("timestamps","queue").replace("39.06","24.70")
+    val legacy = listOf(frame,estimate,thermal,sync,bandwidth,pacing)
+    val previous = SessionSummary.collect(legacy.asSequence())
+    eq(previous.gpu,legacy.joinToString("\n"),"legacy A remains intact")
+    check("Incomplete" !in previous.text,"candidate counters optional on older cores")
+    val a = listOf(frame,estimate,thermal,sync,joins,depth,queue,bandwidth,stores,pacing)
+    val windows = (1..4).map { i -> a.map { it.replace("ready=1.20","ready=$i.20") } }
+    val recent = SessionSummary.collect(windows.flatten().asSequence())
+    eq(recent.gpu,windows.takeLast(3).joinToString("\n\n") { it.joinToString("\n") },"three complete A windows")
+    check("Incomplete" !in recent.text,"A rows do not imply D")
+    val next = SessionSummary.collect((a+legacy).asSequence())
+    eq(next.gpu.substringAfterLast("\n\n"),previous.gpu,"legacy window inherits no candidate counters")
+    val unordered = listOf(frame,estimate,thermal,sync,stores,queue,bandwidth,depth,joins,pacing)
+    eq(SessionSummary.collect(unordered.asSequence()).gpu,a.joinToString("\n"),"A rows in native order")
+    val unavailable = queue.replace("24.70","unsupported")
+    val trimmed = depth.replace("trimmed=0","trimmed=1")
+    eq(SessionSummary.collect(sequenceOf(frame,trimmed,unavailable)).gpu,"$frame\n$trimmed\n$unavailable",
+        "keep fractional draws, enabled trimming and unavailable queue time")
+
+    for (line in listOf(joins,depth,queue,stores)) {
+        for (bad in listOf(line.dropLast(1),line.substringBeforeLast(' '),line+" shader=private",
+            line+" "+line.substringAfterLast(' '),line.substringBeforeLast('=')+"=private",line.replace("30s","10min"))) {
+            val dropped = SessionSummary.collect(sequenceOf(frame,bad))
+            eq(dropped.gpu,frame,"discard malformed ${bad.take(41)}")
+            check("private" !in dropped.text,"no arbitrary candidate text")
+        }
+    }
+    for (bad in listOf(joins.replace("1.20","1.2"),joins.replace("1.20","-1.20"),
+        depth.replace("6.00","6.0"),depth.replace("900.0","900"),depth.replace("900.0","900.00"),
+        depth.replace("700.0","NaN"),depth.replace("1200.0","unsupported"),depth.replace("trimmed=0","trimmed=2"),
+        queue.replace("24.70","24.7"),queue.replace("3.50","unsupported"),queue.replace("1.00","1e2"),
+        stores.replace("attachments","queue"),stores.replace("MiB","bytes"),stores.replace("40.0","40.00"),
+        gpu.replace("2989","2989.0"))) {
+        eq(SessionSummary.collect(sequenceOf(frame,bad)).gpu,frame,"reject invalid native field $bad")
+    }
+    stringsLanguage = "ko"
+    eq(trial.label,"그림자 정점 계산 줄이기","Korean comparison name")
+    check("효과 미확인" in trial.hint && "A로 돌아가" in trial.hint,"Korean warning and rollback")
+    val ko = SessionSummary.collect(a.asSequence())
+    check("화면 대기 포함, 최대 3.50 ms" in ko.text && "24.70 ms" in ko.text && "21.20 ms" !in ko.text,
+        "screen submissions bound possible waiting without subtracting GPU work")
+    check("후보" in ko.text && "1200.0" in ko.text && "1.20" in ko.text,"show candidate counts")
+    check("화면 대기" !in SessionSummary.format(sequenceOf(frame,gpu,queue)),"no queue caveat on timestamps")
+    stringsLanguage = "en"
+}
+
+private fun testGpuWindows() {
+    val all = listOf(frame,gpu,thermal,sync,barriers,bandwidth,pacing,total,part) +
+        (1..8).map { top.replace("top=1","top=$it") } + listOf(samples,compute)
+    val one = all.joinToString("\n")
+    val d = GpuTrial.TIMING.record()
+    val report = SessionSummary.collect((listOf(d)+all).asSequence())
+    eq(report.gpu,one,"all GPU and pacing lines in order, including all eight passes")
+    check("Incomplete" !in report.text && "exclude this window" in report.text,"complete but thermally capped")
+    check("MACHLATOR_GPU_PASS_CHECK=1" in report.applied.orEmpty(),"record applied D")
+    val file = File.createTempFile("field-gpu", ".log")
+    try {
+        val current = one.replace(bandwidth,"$joins\n$depth\n$queue\n$bandwidth\n$stores")
+        val windows = (1..4).map { current.replace("fps=17.1", "fps=$it.0") }
+        file.bufferedWriter().use { out ->
+            for (w in windows) {
+                out.append(w).append("\r\n")
+                out.append("private".repeat(360000)).append(frame).append("\n")
+                out.append(frame.replace("span=30s","span=10min")).append("\n")
+            }
+        }
+        eq(SessionSummary.read(file).gpu,windows.takeLast(3).joinToString("\n\n"),"three intact reports beyond the last 2 MiB")
+    } finally { file.delete() }
+    val next = SessionSummary.collect((all+listOf(frame,gpu)).asSequence())
+    eq(next.gpu.substringAfterLast("\n\n"),"$frame\n$gpu","previous details cleared at next frame")
+    val partialFile = SessionSummary.collect(sequenceOf(total,part,top,samples,compute))
+    eq(partialFile.gpu,listOf(total,part,top,samples,compute).joinToString("\n"),"recover a log starting at GPU totals")
+    check("Missing frame" in partialFile.text,"flag missing frame header")
+    val cut = SessionSummary.collect(sequenceOf(frame,gpu,frame.dropLast(5),samples))
+    eq(cut.gpu,"$frame\n$gpu\n\n$samples","truncated frame boundary cannot contaminate a previous window")
+    val zero = SessionSummary.collect(sequenceOf(frame,barriers,"${pass}basis=timestamps every=16 frames=0",
+        samples.replace("frames=30","frames=0"),compute,top))
+    check("No frames measured" in zero.text && "gpu_samples" in zero.gpu && "gpu_compute" !in zero.gpu &&
+        "span_ms" !in zero.gpu && "top=" !in zero.gpu,"no phantom timing on zero samples")
+    for (p in 0..4) {
+        val partial = SessionSummary.collect(sequenceOf(frame,total,part,samples.replace("partial=0","partial=$p")))
+        eq("Some frames excluded" in partial.text,p>0,"partial $p")
+        eq("Do not draw conclusions" in partial.text,p>3,"strict 10% threshold $p")
+    }
+    for (line in listOf(barriers,samples,compute)) {
+        for (bad in listOf(line.dropLast(1),line.substringBeforeLast(' '),line+" account=private",line+" frames=30",
+            line.substringBeforeLast('=')+"=-1",line.substringBeforeLast('=')+"=NaN",line.substringBeforeLast('=')+"=1e2",
+            line.substringBeforeLast('=')+"=1000000000.00",line.substringBeforeLast('=')+"=1.2")) {
+            eq(SessionSummary.collect(sequenceOf(frame,bad)).gpu,frame,"discard malformed ${bad.take(41)}")
+        }
+    }
+    val privacy = SessionSummary.collect(sequenceOf(frame, total,part,
+        top.replace("123456abcdff","private"),top+" shader=private",d+" private",
+        samples.replace("every=16","every=1.6"),compute.replace("frames=30","frames=31"),"account=private"))
+    eq(privacy.gpu,"$frame\n$total\n$part","only known rows and matching sample counts")
+    check(privacy.applied==null && "private" !in privacy.text,"no arbitrary option text")
+    for (t in GpuTrial.entries) {
+        val env = FieldRun.environment(512,11084,t)
+        eq(FieldRun.applied(env),t,"actual trial $t")
+        eq(t.settings(GpuTrial.Save.BASELINE,30,540,2),GpuTrial.Settings(GpuTrial.BASE,30,0,0),"reset $t to A")
+        if (t != GpuTrial.BASE) eq(FieldRun.applied(env+"MACHLATOR_JOIN_PASSES=1"),null,"extra setting rejected")
+        eq(FieldRun.applied(env+"PRIVATE=extra"),null,"non-trial settings rejected")
+    }
+    eq(GpuTrial.TIMING.settings(GpuTrial.Save.CURRENT,60,540,2),GpuTrial.Settings(GpuTrial.TIMING,60,0,0),"fixed resolution D")
+    eq(FieldRun.environment(512,11084,GpuTrial.SPARE).toList(),
+        FieldRun.environment(512,11084,GpuTrial.BASE).toList()+"MACHLATOR_SPARE_BARRIERS=1","spare opt-in only")
+    check("MACHLATOR_SPARE_BARRIERS=1" in SessionSummary.collect(sequenceOf(GpuTrial.SPARE.record())).applied.orEmpty(),"spare recorded")
+}
+
 fun main() {
+    testKoreanPatch()
+    testGpuWindows()
+    testGpuCandidates()
+    testSixty()
+    testHudRows()
+    testGraphicsAutosave()
+    testFieldGraphics()
     testCatalogue()
     testApply()
     testSummary()

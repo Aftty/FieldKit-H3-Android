@@ -13,12 +13,12 @@ internal fun FieldActivity.launchH3(game: GameEntry) {
     val setup=GameSetup(this,game).apply { load() }
     val settings=setup.prefs()
     val driver=DriverStore.find(this,setup.driverId)
-    val env=FieldRun.environment(settings.getInt(LogStorage.KEY_TEXTURE_MAX,-1),GameSetup.DEVICE_RAM_MB,
-        settings.getString("fieldkit_render",null),settings.getBoolean("fieldkit_gpu_timing",false))
+    val trial=GpuTrial.read(settings.getString(GpuTrial.KEY,null),settings.getBoolean(GpuTrial.OLD_TIMING,false))
+    val env=FieldRun.environment(settings.getInt(LogStorage.KEY_TEXTURE_MAX,-1),GameSetup.DEVICE_RAM_MB,trial)
     val start=System.currentTimeMillis()
     val stamp=SimpleDateFormat("yyyyMMdd_HHmmss",Locale.US).format(Date(start))
     val log=File(LogStorage.getLogsDir(this).apply { mkdirs() },"machlator_$stamp.log")
-    settings.edit().putString(LogStorage.KEY_LAST_LOG,log.absolutePath).apply()
+    settings.edit().putString(LogStorage.KEY_LAST_LOG,log.absolutePath).putString(GpuTrial.LAST,trial.name).apply()
     StoreJob.pauseForGame(this)
     GameLibrary.notePlayed(this,game.id)
     FieldRun(FieldRun.path(GameLibrary.gameDir(this,game.id)),start,0).mark(FieldRun.Stage.REQUEST)
@@ -36,6 +36,7 @@ internal fun FieldActivity.launchH3(game: GameEntry) {
         val (_,width,height)=GameActivity.resolutionForHeight(setup.renderHeight)
         putExtra(GameActivity.EXTRA_RENDER_WIDTH,width)
         putExtra(GameActivity.EXTRA_RENDER_HEIGHT,height)
+        putExtra(GameActivity.EXTRA_FIELD_FPS,setup.live.fpsLimit)
         putExtra(GameActivity.EXTRA_VK_DRIVER_DIR,driver?.dir?.absolutePath.orEmpty())
         putExtra(GameActivity.EXTRA_VK_DRIVER_LIB,driver?.libraryName.orEmpty())
         putExtra(GameActivity.EXTRA_ENV_VARS,env)

@@ -58,6 +58,7 @@ def compile_app(tc: toolchain.Toolchain) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--compile-app", action="store_true", help="also compile all Kotlin sources of the app (no APK)")
+    ap.add_argument("--bench", action="store_true", help="measure JVM allocations for continuous camera input")
     opts = ap.parse_args()
     host_load.be_gentle()
     tc = toolchain.find(java=True, kotlin=True)
@@ -68,6 +69,8 @@ def main() -> int:
     jar = WORK / "controls_test.jar"
     strings_kt = WORK / "R.kt"  # R.string, str() and the launcher's texts (res/values*/strings.xml)
     launcher_strings.test_kotlin(strings_kt)
+    if opts.bench:
+        SOURCES.append(Path(__file__).with_name("InputBench.kt"))
     cmd = [str(tc.kotlinc), "-jvm-target", "17", "-nowarn", "-d", str(jar), *[str(s) for s in SOURCES + [strings_kt]]]
     print(">>", " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True, env=tc.env())
@@ -77,6 +80,8 @@ def main() -> int:
     code = subprocess.run(run).returncode
     if code != 0:
         return code
+    if opts.bench:
+        subprocess.run([*run[:-1], "kr.fieldkit.h3.mac.InputBenchKt"], check=True)
     if opts.compile_app:
         compile_app(tc)
     return 0

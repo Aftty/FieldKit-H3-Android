@@ -2,7 +2,7 @@
 
 FieldKit H3 includes a modified [Machlator](https://github.com/K1rAQu/Machlator) runtime under the [MIT license](LICENSE). The launcher, controls and packaging are specific to HITMAN. The APK including FSR 4 Lite is distributed under [GPL-3.0](COPYING).
 
-[Corresponding source for v1.0.0](https://github.com/Aftty/FieldKit-H3-Android/tree/v1.0.0). License texts are in `assets/licenses/` in the APK.
+[Corresponding source for v1.1.0](https://github.com/Aftty/FieldKit-H3-Android/tree/v1.1.0). [Offline Korean patch converter notices](pc/korean/THIRD_PARTY_NOTICES.txt). License texts are in `assets/licenses/` in the APK.
 
 ## AMD FidelityFX Super Resolution 1: MIT
 

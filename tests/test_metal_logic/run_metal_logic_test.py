@@ -37,6 +37,7 @@ TESTS = {
     "event_order": ["tests/test_metal_logic/event_order_test.cpp"],
     "history_check": ["tests/test_metal_logic/history_check_test.cpp"],
     "empty_fragment": ["tests/test_metal_logic/empty_fragment_test.cpp"],
+    "pass_facts": ["tests/test_metal_logic/pass_facts_test.cpp"],
     "xfer_ranges": ["tests/test_metal_logic/xfer_ranges_test.cpp"],
     "light_check": ["tests/test_metal_logic/light_check_test.cpp"],
     "output_encoding": ["tests/test_metal_logic/output_encoding_test.cpp"],

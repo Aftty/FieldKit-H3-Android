@@ -8,8 +8,9 @@ import android.graphics.drawable.RippleDrawable
 import android.view.*
 import android.widget.*
 
-enum class FieldPage(val title: String) {
-    HOME("Play"), STORE("Steam"), INPUT("Controls"), GPU("Graphics"), LOG("Status")
+enum class FieldPage(val title: Int) {
+    HOME(R.string.fk_play), STORE(R.string.fk_steam), INPUT(R.string.fk_controls),
+    GPU(R.string.fk_graphics), LOG(R.string.fk_status), SETTINGS(R.string.fk_settings)
 }
 
 /** Fixed navigation while the selected page scrolls. Supports narrow multi-window displays. */
@@ -79,7 +80,7 @@ class FieldShell(ctx: Context, val content: ScrollView, private val select: (Fie
         }
         for (key in FieldPage.entries) {
             val button=TextView(context).apply {
-                text=key.title
+                text=str(key.title)
                 typeface=Typeface.DEFAULT_BOLD
                 val icon = when(key) {
                     FieldPage.HOME -> R.drawable.field_play
@@ -87,6 +88,7 @@ class FieldShell(ctx: Context, val content: ScrollView, private val select: (Fie
                     FieldPage.INPUT -> R.drawable.field_controls
                     FieldPage.GPU -> R.drawable.field_screen
                     FieldPage.LOG -> R.drawable.field_pulse
+                    FieldPage.SETTINGS -> R.drawable.field_settings
                 }
                 if (horizontal) {
                     gravity=Gravity.CENTER_VERTICAL
@@ -117,6 +119,7 @@ class FieldShell(ctx: Context, val content: ScrollView, private val select: (Fie
         val reveal = page != selected || tabs[selected]?.isSelected == false
         page=selected
         for ((k,v) in tabs) {
+            v.text = str(k.title)
             val on = k==selected
             v.isSelected=on
             v.setTextColor(if(on) Color.WHITE else 0xffb6b6bf.toInt())

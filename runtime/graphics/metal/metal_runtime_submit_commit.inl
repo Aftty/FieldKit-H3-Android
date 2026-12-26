@@ -537,6 +537,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
     CmdOwnedHandles owned = take_cmd_handles(cb);
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     bool acquire_pending = cb->acquire_sem != VK_NULL_HANDLE && !cb->acquire_waited;
+    cb->waits_for_screen = cb->acquire_sem != VK_NULL_HANDLE || fg_frame.count > 0;
     if (acquire_pending) submit_taken_parts_locked();  // they do not wait for the swapchain image
     trace_submit(cb, g_present_count.load(std::memory_order_relaxed));
     gpu_timing_note_submit(cb->submit_seq);
