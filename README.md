@@ -26,6 +26,16 @@ Start with **Balanced**. You can change the resolution and frame limit independe
 
 Actual frame rates vary by device, scene and temperature. **Status** shows rendered and displayed FPS separately and lets you copy up to 90 seconds of GPU measurements.
 
+<details>
+<summary>How to read a GPU report</summary>
+
+In **Graphics**, choose **Apply baseline A** to measure normal play. For a breakdown by render pass, repeat the same scene with **D · Measure GPU pass times**. Timing adds overhead, so use the baseline run for FPS comparisons. Open **Status → Copy GPU counters** after each run.
+
+- **Queue time** — In `gpu_queue`, `screen_ms` is the upper bound on time spent waiting for a screen image. It also includes GPU work, so subtracting it from `busy_ms` can underestimate rendering time.
+- **Render passes** — In `gpu_joins`, `ready` counts possible merges and `joined` counts actual merges. Both are per-frame averages.
+
+</details>
+
 ## Controls and language
 
 - **Camera** — Swipe on the right to aim. Drag farther to keep turning and lift your finger to stop.
