@@ -1,0 +1,51 @@
+name: Verify and attach FieldKit H3 build 300103
+on:
+  push:
+    branches: [release/upload-301-500554367]
+permissions:
+  contents: write
+jobs:
+  attach:
+    if: github.repository == 'Aftty/FieldKit-H3-Android' && github.event.repository.private == false && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check draft, upload and verify APK and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo=Aftty/FieldKit-H3-Android
+          endpoint=repos/$repo/releases/500554367
+          check_target() {
+            gh api "repos/$repo" | jq -e '.id == 1511588883 and .private == false' >/dev/null
+            gh api "$endpoint" | jq -e '.id == 500554367 and .draft == true and .prerelease == false and .tag_name == "v3.0.1" and .target_commitish == "eee7534cb9c4ef6c95bd83fc72593cb085ff0cb3" and (.assets|length) == 0' >/dev/null
+          }
+          check_target
+          apk=FieldKit-H3-v3.0.1-300103-arm64-v8a.apk
+          for oid in f0bea3d410fdeab5458e4e74774ab1999917126a 6c3438448a9abe3956c923ea09f4f461314d5e22 97bd59a3655c0d14bf6d4bf717d757d79a53af87 3c8708c97ff1451d2fc2c0c183d0712493813bf9 36b9fb51aae2900e5cc84d0dc140bbc5396908d1 dd098950cc18683dc89006f6dd1e336967dd0b7b 1191ed26077e8b64b01dd3d418c137e95359105d 208ac97aaf29b6fc4f1655dc083abdd7baff9e4f; do
+            for attempt in 1 2 3 4; do
+              gh api -H 'Accept: application/vnd.github.raw+json' "repos/$repo/git/blobs/$oid" > part && break
+              if [ "$attempt" = 4 ]; then exit 1; fi
+              sleep 3
+            done
+            test "$(git hash-object part)" = "$oid"
+            cat part >> "$apk"
+          done
+          echo "4fe1ef9e6db89c68450bb54eb31f6791be810dbdaaf3689f05f0b3cb1d7363d6  $apk" > "$apk.sha256"
+          sha256sum -c "$apk.sha256"
+          echo "c27e0e710aed30b9da27fe85f2a06cc22ca4064b76d10c8a3d611c5614498c76  $apk.sha256" | sha256sum -c
+          unzip -p "$apk" lib/arm64-v8a/libmachlator.so > core.so
+          echo '8a14bcba90d9424bc48acc380ac1b7711cae4eb26cd355671496168980dd9bd7  core.so' | sha256sum -c
+          unzip -p "$apk" lib/arm64-v8a/libmlr_lsfg.so > lsfg.so
+          echo '73eb3124d26c5125e145c19dc1ef43042be57f5d649b7449bf8eed0ad829a053  lsfg.so' | sha256sum -c
+          check_target
+          gh release upload v3.0.1 "$apk" "$apk.sha256" --repo "$repo"
+          gh api "$endpoint" > uploaded.json
+          jq -e '.draft and (.assets|length)==2' uploaded.json
+          for file in "$apk" "$apk.sha256"; do
+            id=$(jq -er --arg filename "$file" '.assets[] | select(.name==$filename and .state=="uploaded") | .id' uploaded.json)
+            gh api -H 'Accept: application/octet-stream' "repos/$repo/releases/assets/$id" > "check-$file"
+            cmp "$file" "check-$file"
+            sha256sum "check-$file"
+          done
